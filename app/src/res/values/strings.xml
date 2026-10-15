@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">TEAMZZAZAN</string>
+    <string name="launcher_name">TEAMZZAZAN</string>
+    <string name="launch_url">https://teamzzazan.p-e.kr:8080/?app=twa</string>
+    <string name="host_name">teamzzazan.p-e.kr</string>
+    <string name="web_manifest_url">https://teamzzazan.p-e.kr:8080/manifest.webmanifest</string>
+    <string name="asset_statements">[{"include":"https://teamzzazan.p-e.kr:8080/.well-known/assetlinks.json"}]</string>
+    <string name="fallback_type">customtabs</string>
+    <string name="orientation">portrait</string>
+</resources>

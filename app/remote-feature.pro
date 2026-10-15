@@ -1,0 +1,4 @@
+-keep interface kr.pe.teamzzazan.stock.FeatureModule { *; }
+-keep class kr.pe.teamzzazan.stock.FeatureModuleRuntime { *; }
+-keep class org.eclipse.jdt.** { *; }
+-keep class com.android.tools.r8.** { *; }

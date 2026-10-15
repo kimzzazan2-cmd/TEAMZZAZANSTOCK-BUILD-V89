@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">TEAMZZAZANStock</string>
+    <string name="launcher_name">TEAMZZAZANStock</string>
+    <string name="launch_url">http://45.207.58.17:8080/?app=twa</string>
+    <string name="host_name">45.207.58.17</string>
+    <string name="web_manifest_url">https://teamzzazan.xyz/teamzzazan-stock.webmanifest</string>
+    <string name="asset_statements">[{\"include\":\"http://45.207.58.17:8080/.well-known/assetlinks.json\"},{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://teamzzazan.xyz\"}},{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://teamzzazan.xyz:8080\"}},{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://teamzzazan.p-e.kr:8080\"}}]</string>
+    <string name="fallback_type">customtabs</string>
+    <string name="orientation">portrait</string>
+</resources>

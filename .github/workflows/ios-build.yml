@@ -1,0 +1,63 @@
+name: iOS build check
+
+on:
+  push:
+    paths:
+      - 'TEAMZZAZAN-iOS/**'
+      - 'TEAMZZAZANStock.xcodeproj/**'
+      - 'TEAMZZAZANStock/**'
+      - '.github/workflows/ios-build.yml'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Choose iOS project
+        shell: bash
+        run: |
+          if [[ -d TEAMZZAZAN-iOS/TEAMZZAZANStock.xcodeproj ]]; then
+            echo 'IOS_DIR=TEAMZZAZAN-iOS' >> "$GITHUB_ENV"
+          elif [[ -d TEAMZZAZANStock.xcodeproj ]]; then
+            echo 'IOS_DIR=.' >> "$GITHUB_ENV"
+          else
+            echo 'TEAMZZAZANStock.xcodeproj is missing' >&2
+            exit 1
+          fi
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build unsigned iOS Simulator app
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "$IOS_DIR/TEAMZZAZANStock.xcodeproj" \
+            -scheme TEAMZZAZANStock \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/teamzzazan-derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Zip simulator build
+        if: success()
+        shell: bash
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/teamzzazan-derived/Build/Products/Debug-iphonesimulator/TEAMZZAZANStock.app" \
+            "$RUNNER_TEMP/TEAMZZAZANStock-simulator.zip"
+
+      - name: Upload build
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TEAMZZAZANStock-iOS-simulator
+          path: ${{ runner.temp }}/TEAMZZAZANStock-simulator.zip
+          if-no-files-found: error

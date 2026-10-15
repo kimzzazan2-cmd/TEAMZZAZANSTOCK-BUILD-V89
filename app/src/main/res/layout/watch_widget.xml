@@ -1,0 +1,14 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="14dp"
+    android:background="@drawable/watch_widget_bg">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="42dp" android:gravity="center_vertical">
+        <TextView android:id="@+id/widget_title" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_vertical" android:text="관심종목" android:textColor="#EFF4FC" android:textSize="16sp" android:textStyle="bold" />
+        <TextView android:id="@+id/widget_refresh" android:layout_width="58dp" android:layout_height="42dp" android:gravity="center" android:text="LIVE" android:textColor="#B7D0FF" android:textSize="12sp" android:textStyle="bold" android:contentDescription="실시간 갱신 시작" />
+    </LinearLayout>
+    <TextView android:id="@+id/widget_status" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingBottom="6dp" android:text="관심종목 불러오는 중…" android:textColor="#A7B5C9" android:textSize="10sp" android:singleLine="true" android:ellipsize="end" />
+    <GridView android:id="@+id/widget_grid" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:numColumns="2" android:columnWidth="120dp" android:horizontalSpacing="8dp" android:verticalSpacing="8dp" android:stretchMode="columnWidth" android:gravity="center" android:clipToPadding="false" android:paddingBottom="2dp" />
+    <TextView android:id="@+id/widget_empty" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center" android:text="등록된 관심종목이 없습니다" android:textColor="#A7B5C9" android:textSize="12sp" android:visibility="gone" />
+</LinearLayout>

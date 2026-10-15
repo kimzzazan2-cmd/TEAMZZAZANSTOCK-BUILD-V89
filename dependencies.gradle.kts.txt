@@ -1,0 +1,3 @@
+// Add inside the existing app/build.gradle.kts dependencies block.
+implementation("org.eclipse.jdt:ecj:3.40.0")
+implementation("com.android.tools:r8:8.13.23")

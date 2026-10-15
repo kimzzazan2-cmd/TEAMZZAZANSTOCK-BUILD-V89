@@ -1,0 +1,60 @@
+name: iPad sideload IPA (unsigned)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  device-ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate Xcode project
+        shell: bash
+        run: |
+          if [[ -d TEAMZZAZAN-iOS/TEAMZZAZANStock.xcodeproj ]]; then
+            echo 'IOS_DIR=TEAMZZAZAN-iOS' >> "$GITHUB_ENV"
+          elif [[ -d TEAMZZAZANStock.xcodeproj ]]; then
+            echo 'IOS_DIR=.' >> "$GITHUB_ENV"
+          else
+            echo 'TEAMZZAZANStock.xcodeproj was not found' >&2
+            exit 1
+          fi
+
+      - name: Build for physical iPhone and iPad
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild \
+            -project "$IOS_DIR/TEAMZZAZANStock.xcodeproj" \
+            -scheme TEAMZZAZANStock \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/teamzzazan-device" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned IPA for sideload signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/teamzzazan-device/Build/Products/Release-iphoneos/TEAMZZAZANStock.app"
+          test -d "$app"
+          mkdir -p "$RUNNER_TEMP/sideload/Payload"
+          cp -R "$app" "$RUNNER_TEMP/sideload/Payload/"
+          cd "$RUNNER_TEMP/sideload"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$RUNNER_TEMP/TEAMZZAZANStock-device-unsigned.ipa"
+          test -s "$RUNNER_TEMP/TEAMZZAZANStock-device-unsigned.ipa"
+
+      - name: Upload IPA for Sideloadly or AltServer signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: TEAMZZAZANStock-DEVICE-UNSIGNED-sign-on-install
+          path: ${{ runner.temp }}/TEAMZZAZANStock-device-unsigned.ipa
+          if-no-files-found: error
