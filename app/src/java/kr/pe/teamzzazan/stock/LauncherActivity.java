@@ -23,7 +23,7 @@ import java.net.URL;
 
 public class LauncherActivity extends Activity {
 
-    private static final String BASE_URL = "https://teamzzazan.p-e.kr:8080";
+    private static final String BASE_URL = "https://kemonofurrybest.com:23052";
     private static final int BG = Color.rgb(15, 18, 24);
     private static final int CARD = Color.rgb(24, 28, 36);
     private static final int CARD_2 = Color.rgb(31, 36, 46);

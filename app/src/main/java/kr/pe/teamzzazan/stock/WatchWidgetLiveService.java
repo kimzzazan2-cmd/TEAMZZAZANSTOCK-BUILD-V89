@@ -199,7 +199,7 @@ public class WatchWidgetLiveService extends Service {
 
     private JSONObject get(String endpoint) throws Exception {
         if (stopped || Thread.currentThread().isInterrupted()) throw new InterruptedException();
-        HttpURLConnection connection = (HttpURLConnection) new URL("https://teamzzazan.p-e.kr:8080" + endpoint).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) new URL("https://kemonofurrybest.com:23052" + endpoint).openConnection();
         try { connection.setConnectTimeout(4000); connection.setReadTimeout(5000); connection.setUseCaches(false); connection.setRequestProperty("Accept", "application/json"); if (connection.getResponseCode() != 200) throw new IOException("HTTP");
             StringBuilder text = new StringBuilder(); try (BufferedReader r = new BufferedReader(new InputStreamReader(connection.getInputStream(), "UTF-8"))) { String line; while ((line = r.readLine()) != null) { if (stopped) throw new InterruptedException(); text.append(line); if (text.length() > 1000000) throw new IOException("large response"); } }
             JSONObject obj = new JSONObject(text.toString()); if (obj.has("error") && !obj.isNull("error") && !obj.optString("error").isEmpty()) throw new IOException("API error"); return obj;
