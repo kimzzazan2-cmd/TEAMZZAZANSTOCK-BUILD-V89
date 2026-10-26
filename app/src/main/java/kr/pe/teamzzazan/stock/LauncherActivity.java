@@ -32,7 +32,8 @@ import android.provider.Settings;
 import java.nio.file.Files;
 import java.util.Locale;
 public final class LauncherActivity extends Activity {
- private static final String BASE="https://kemonofurrybest.com:23052";
+ // Update delivery is independent from the market-data API server.
+ private static final String BASE="https://teamzzazan.xyz:8080";
  private final Handler ui=new Handler(Looper.getMainLooper());
  private final ExecutorService worker=Executors.newSingleThreadExecutor();
  private volatile AppModule app;
@@ -134,7 +135,7 @@ public final class LauncherActivity extends Activity {
  }
  private byte[] get(URL url,int limit)throws Exception{
   Exception last=null;
-  String[] origins=new String[]{BASE};
+  String[] origins=url.getPath().startsWith("/download/")?new String[]{BASE,"https://teamzzazan.xyz"}:new String[]{BASE};
   for(String origin:origins){
    HttpURLConnection c=(HttpURLConnection)new URL(origin+url.getFile()).openConnection();
    c.setConnectTimeout(12000);c.setReadTimeout(25000);c.setInstanceFollowRedirects(false);c.setRequestProperty("Cache-Control","no-cache");
