@@ -1,3 +1,4 @@
+import WebKit
 import SwiftUI
 import Charts
 import SafariServices
@@ -49,7 +50,7 @@ private enum APIError: LocalizedError {
     var errorDescription: String? { if case .response(let value) = self { return value }; return nil }
 }
 private enum API {
-    static let base = URL(string: "https://teamzzazan.p-e.kr:8080")!
+    static let base = URL(string: "https://teamzzazan.xyz:8080")!
     static func call(_ path: String, body: [String: Any]? = nil, key: String? = nil) async throws -> [String: Any] {
         guard let url = URL(string: path, relativeTo: base)?.absoluteURL, url.host == base.host else {
             throw APIError.response("주소가 올바르지 않습니다.")
@@ -125,7 +126,6 @@ private enum TradeKey {
     @Published var fx = 0.0
     @Published var quote: [String: Any] = [:]
     @Published var book: [String: Any] = [:]
-    @Published var chart: [String: Any] = [:]
     @Published var ranking: [String: Any] = [:]
     @Published var rankingKind = "popular"
     @Published var stockInfo: [String: Any] = [:]
@@ -145,10 +145,6 @@ private enum TradeKey {
     @Published var paper = UserDefaults.standard.bool(forKey: "ios_paper_enabled")
     @Published var tradeReady = false
     @Published var liveTrade = false
-    @Published var chartRange = "1D"
-    @Published var chartMA5 = true
-    @Published var chartMA20 = true
-    @Published var chartVolume = true
     @Published var eventLimit = 3
     @Published var alerts: [[String: Any]] = []
     @Published var ticks: [[String: Any]] = []
@@ -177,7 +173,7 @@ private enum TradeKey {
         guard !symbol.isEmpty, ["US", "KR"].contains(nextMarket) else { return }
         generation += 1
         market = nextMarket; code = symbol; name = item.string("name", symbol)
-        price = 0; base = 0; quote = [:]; book = [:]; chart = [:]; ticks = []
+        price = 0; base = 0; quote = [:]; book = [:]; ticks = []
         lastQuote = [:]; lastBook = [:]; lastTiers = []
         stockInfo = [:]; surge = [:]; events = [:]; community = [:]; halt = [:]; priceZone = [:]
         tab = "quote"; error = ""; lastReceipt = nil
@@ -323,7 +319,7 @@ private enum TradeKey {
     }
     func refreshTab() async {
         switch tab {
-        case "chart": await loadChart()
+        case "chart": break // TZMarketChart owns its requests
         case "popular": await loadRankings()
         case "stockinfo": await loadStockInfo(); await loadEvents()
         case "community": await loadCommunity()
@@ -332,14 +328,6 @@ private enum TradeKey {
         }
     }
     func select(_ value: String) { tab = value; Task { await refreshTab() } }
-    func loadChart() async {
-        let snapshot = generation
-        let path = kr ? "/api/kr/chart-data" : "/api/chart-data"
-        do {
-            let data = try await API.call(path + "?" + query(["code": code, "range": chartRange]))
-            if snapshot == generation { chart = data }
-        } catch { if snapshot == generation { self.error = error.localizedDescription } }
-    }
     func loadRankings() async {
         let kind = rankingKind
         do {
@@ -927,51 +915,611 @@ private struct Candle: Identifiable {
 }
 private struct ChartScreen: View {
     @ObservedObject var store: StockStore
-    private var candles: [Candle] {
-        store.chart.rows("candles").enumerated().compactMap { pair in
-            let index = pair.offset, row = pair.element
-            let close = row.number("close") > 0 ? row.number("close") : row.number("c")
-            return close > 0 ? Candle(id: index, time: row.string("time", row.string("date", String(index))),
-                                      close: close, high: row.number("high"), low: row.number("low"), volume: row.number("volume")) : nil
+    @Environment(\.scenePhase) private var phase
+    @State private var height: CGFloat = 730
+
+    var body: some View {
+        TZMarketChart(market: store.market, ticker: store.code, price: store.price, fx: store.fx,
+                      active: phase == .active, height: $height)
+            .id(store.market + ":" + store.code)
+            .frame(maxWidth: .infinity).frame(height: height)
+    }
+}
+
+// The renderer is packaged in the app. It can only request the three chart feeds.
+private struct TZMarketChart: UIViewControllerRepresentable {
+    let market: String
+    let ticker: String
+    let price: Double
+    let fx: Double
+    let active: Bool
+    @Binding var height: CGFloat
+
+    func makeUIViewController(context: Context) -> TZChartController {
+        let controller = TZChartController(self)
+        controller.loadViewIfNeeded()
+        return controller
+    }
+    func updateUIViewController(_ view: TZChartController, context: Context) {
+        view.refresh(self)
+    }
+    static func dismantleUIViewController(_ view: TZChartController, coordinator: ()) {
+        view.stop()
+    }
+}
+
+@MainActor private final class TZChartRelay: NSObject, WKScriptMessageHandler {
+    weak var owner: TZChartController?
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let object = message.body as? [String: Any] else { return }
+        owner?.receive(object)
+    }
+}
+
+@MainActor private final class TZChartController: UIViewController, WKNavigationDelegate {
+    private var input: TZMarketChart
+    private var browser: WKWebView!
+    private var task: Task<Void, Never>?
+    private var loaded = false
+    private var stopped = false
+    private var expanded: UIViewController?
+    private var prefsKey: String { "tz.chart.android.v1" }
+    private var anchorKey: String { prefsKey + "." + input.market + "." + input.ticker }
+
+    init(_ input: TZMarketChart) {
+        self.input = input
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let config = WKWebViewConfiguration()
+        let relay = TZChartRelay()
+        relay.owner = self
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.add(relay, name: "tzChart")
+        browser = WKWebView(frame: .zero, configuration: config)
+        browser.navigationDelegate = self
+        browser.isOpaque = false
+        browser.scrollView.bounces = false
+        browser.scrollView.contentInsetAdjustmentBehavior = .never
+        browser.scrollView.pinchGestureRecognizer?.isEnabled = false
+        browser.scrollView.isScrollEnabled = false
+        install(in: self)
+        browser.loadHTMLString(tzChartDocument, baseURL: nil)
+    }
+    private func install(in host: UIViewController) {
+        browser.removeFromSuperview()
+        host.view.backgroundColor = UIColor(red: 22/255, green: 22/255, blue: 27/255, alpha: 1)
+        host.view.addSubview(browser)
+        browser.translatesAutoresizingMaskIntoConstraints = false
+        let guide = host.view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            browser.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            browser.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            browser.topAnchor.constraint(equalTo: guide.topAnchor),
+            browser.bottomAnchor.constraint(equalTo: guide.bottomAnchor)
+        ])
+    }
+    private func setFull(_ full: Bool) {
+        if full && expanded == nil {
+            let page = UIViewController()
+            page.modalPresentationStyle = .fullScreen
+            expanded = page
+            install(in: page)
+            browser.scrollView.isScrollEnabled = true
+            present(page, animated: true)
+        } else if !full, let page = expanded {
+            expanded = nil
+            install(in: self)
+            browser.scrollView.isScrollEnabled = false
+            page.dismiss(animated: true)
+        }
+        send(["type": "expand", "full": full])
+    }
+    func stop() {
+        stopped = true
+        task?.cancel()
+        browser?.configuration.userContentController.removeScriptMessageHandler(forName: "tzChart")
+        browser?.stopLoading()
+        expanded?.dismiss(animated: false)
+        expanded = nil
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard !stopped else { return }
+        task?.cancel()
+        loaded = false
+        webView.loadHTMLString(tzChartDocument, baseURL: nil)
+    }
+    private func send(_ packet: [String: Any]) {
+        guard loaded && !stopped else { return }
+        browser.callAsyncJavaScript("window.tzReceive(packet)", arguments: ["packet": packet],
+                                    in: nil, in: .page, completionHandler: nil)
+    }
+    func refresh(_ value: TZMarketChart) {
+        guard input.market == value.market, input.ticker == value.ticker else { return }
+        let resume = !input.active && value.active
+        let changed = input.price != value.price || input.fx != value.fx || input.active != value.active
+        input = value
+        guard changed else { return }
+        send(["type": "quote", "price": value.price, "fx": value.fx, "active": value.active, "resume": resume])
+    }
+    func receive(_ m: [String: Any]) {
+        guard !stopped, let type = m["type"] as? String else { return }
+        switch type {
+        case "ready":
+            loaded = true
+            send(["type": "init", "ticker": input.ticker, "market": input.market,
+                  "price": input.price, "fx": input.fx, "active": input.active,
+                  "settings": UserDefaults.standard.string(forKey: prefsKey) ?? "{}",
+                  "anchor": UserDefaults.standard.double(forKey: anchorKey)])
+            if expanded != nil { send(["type": "expand", "full": true]) }
+        case "save":
+            if let settings = m["settings"] as? String, settings.utf8.count < 16000 {
+                UserDefaults.standard.set(settings, forKey: prefsKey)
+                UserDefaults.standard.set((m["anchor"] as? NSNumber)?.doubleValue ?? 0, forKey: anchorKey)
+            }
+        case "height":
+            if let n = m["height"] as? NSNumber {
+                let newHeight = min(3600, max(300, CGFloat(n.doubleValue)))
+                if input.height != newHeight { input.height = newHeight }
+            }
+        case "expand": setFull(m["full"] as? Bool ?? false)
+        case "load": fetch(m)
+        default: break
         }
     }
-    var body: some View {
-        Card { VStack(alignment: .leading, spacing: 10) {
-            Text("가격 차트").font(.headline)
-            HStack { Text(store.displayPrice).font(.title2.bold()); Text(pct(store.change)).foregroundStyle(store.change >= 0 ? Theme.red : Theme.blue) }
-            Text(store.chart.string("source") + " · " + store.chart.string("interval_label")).font(.caption2).foregroundStyle(Theme.sub)
-            ScrollView(.horizontal, showsIndicators: false) { HStack {
-                ForEach([("1D", "1일"), ("1W", "1주"), ("1M", "1개월"), ("3M", "3개월"), ("1Y", "1년")], id: \.0) { pair in
-                    Chip(title: pair.1, selected: store.chartRange == pair.0) { store.chartRange = pair.0; Task { await store.loadChart() } }
-                }
-            }}
-            HStack {
-                Chip(title: "MA5", selected: store.chartMA5) { store.chartMA5.toggle() }
-                Chip(title: "MA20", selected: store.chartMA20) { store.chartMA20.toggle() }
-                Chip(title: "거래량", selected: store.chartVolume) { store.chartVolume.toggle() }
-            }
-            if candles.count > 1 {
-                Chart {
-                    ForEach(candles) { point in LineMark(x: .value("시점", point.id), y: .value("가격", point.close))
-                        .foregroundStyle(Theme.red) }
-                    if store.chartMA5 { ForEach(average(5)) { point in LineMark(x: .value("시점", point.id), y: .value("MA5", point.close)).foregroundStyle(Theme.yellow) } }
-                    if store.chartMA20 { ForEach(average(20)) { point in LineMark(x: .value("시점", point.id), y: .value("MA20", point.close)).foregroundStyle(Theme.blue) } }
-                }.frame(height: 260).chartXAxis(.hidden)
-                if store.chartVolume { Chart(candles) { point in BarMark(x: .value("시점", point.id), y: .value("거래량", point.volume)).foregroundStyle(Theme.blue) }.frame(height: 65).chartXAxis(.hidden) }
-            } else { ProgressView("차트 데이터 대기").frame(maxWidth: .infinity).frame(height: 240) }
-            HStack { Text("기간 고가 \(money(store.chart.number("high"), kr: store.kr))")
-                Spacer(); Text("기간 저가 \(money(store.chart.number("low"), kr: store.kr))") }.font(.caption).foregroundStyle(Theme.sub)
-        }}
-    }
-    private func average(_ length: Int) -> [Candle] {
-        let data = candles
-        guard data.count >= length else { return [] }
-        return (length - 1..<data.count).map { end in
-            let value = data[end - length + 1...end].map(\.close).reduce(0, +) / Double(length)
-            return Candle(id: data[end].id, time: data[end].time, close: value, high: 0, low: 0, volume: 0)
+    private func fetch(_ m: [String: Any]) {
+        guard let serial = m["serial"] as? Int, let mode = m["mode"] as? String else { return }
+        var fields = ["code": input.ticker, "market": input.market]
+        let route: String
+        switch mode {
+        case "minute":
+            route = "/api/native/minute-chart"
+        case "tick":
+            guard let count = m["count"] as? Int, [1,10,30,60,120].contains(count) else { return }
+            route = "/api/native/tick-chart"
+            fields["count"] = String(count)
+            if let day = m["day"] as? String, day.count == 10 { fields["day"] = day }
+        case "day":
+            guard let key = m["range"] as? String, ["1D","1W","1M","3M","1Y"].contains(key) else { return }
+            route = input.market == "KR" ? "/api/kr/chart-data" : "/api/chart-data"
+            fields = ["code": input.ticker, "range": key]
+        default: return
+        }
+        for key in ["before","after"] {
+            if let value = m[key] as? NSNumber, value.int64Value > 0 { fields[key] = String(value.int64Value) }
+        }
+        let url = route + "?" + query(fields)
+        task?.cancel()
+        task = Task { @MainActor [weak self] in
+            var packet: [String: Any] = ["type": "data", "serial": serial]
+            do { packet["data"] = try await API.call(url) }
+            catch { packet["missing"] = error.localizedDescription.contains("404") }
+            guard !Task.isCancelled else { return }
+            self?.send(packet)
         }
     }
 }
+private let tzChartDocument = ####"""
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0,maximum-scale=1.0,user-scalable=no"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>
+:root{color-scheme:dark;--b:#398ff8;--m:#a0a0ab}*{box-sizing:border-box}body{margin:0;background:#16161b;color:#eeeef3;font:13px -apple-system,system-ui,sans-serif;-webkit-user-select:none}main{padding:6px 4px}header,nav,#ranges,footer{display:flex;align-items:center;gap:3px}button{font:inherit;color:#c5c5cd;border:0;min-height:38px;background:none;flex:1;border-radius:9px;touch-action:manipulation;padding:0 5px}button:active,.chosen{background:#27272f;color:white}header button{flex:0 0 40px;height:44px;font-size:19px}#money{font-size:14px}#detail{flex:1;text-align:left;color:var(--b);font-weight:600;font-size:14px}nav button,#ranges button{font-size:12px}#interval{flex:0 0 80px;background:#27272f;color:white;font-size:13px}#source,#foot{color:var(--m);font-size:10px;padding:6px 6px 0;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#plot{position:relative}#axis{position:absolute;right:0;top:0;touch-action:none;width:66px;height:100%}canvas{display:block;width:100%;touch-action:pan-y}#shade{position:fixed;inset:0;z-index:3;background:#07070a88;display:flex;justify-content:center;align-items:flex-start;padding-top:8px}section{width:100%;max-width:580px;max-height:min(94%,540px);display:flex;flex-direction:column;padding:12px 14px 18px;background:#21212a;border-radius:18px}#list{overflow:auto;min-height:100px;overscroll-behavior:contain}h3{margin:6px;font-size:16px;flex:1}#list label{display:flex;align-items:center;min-height:42px;gap:6px;border-bottom:1px solid #37373f}input[type=checkbox]{accent-color:var(--b);width:18px;height:18px}input[type=number]{width:62px;background:#30303a;color:white;font-size:16px;min-height:32px;border:none;border-radius:6px;padding:4px;user-select:text}#list small{color:var(--m);margin-right:4px}.settings{display:flex;gap:8px;flex-wrap:wrap;padding:5px 2px 8px 24px}footer{padding-top:10px}#apply{background:#287be0;color:white;flex:2}#list h4{color:var(--m);margin:12px 0}.choices{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}#tabs{display:flex;gap:4px}#tabs .chosen,.choices .chosen{background:#263f64;color:#acd1ff}[hidden]{display:none!important}
+</style></head><body><main>
+<header><button id="detail">✓ 자세한 차트</button><button id="money" aria-label="통화 전환">원</button><button id="expand" aria-label="전체화면">⤢</button><button id="prefs" aria-label="차트 설정">⚙︎</button></header>
+<div id="plot"><canvas aria-label="가격과 거래량 차트"></canvas><div id="axis"></div></div><nav><button id="left">‹</button><button id="auto">자동</button><button id="latest">최신</button><button id="right">›</button></nav>
+<div id="ranges"><button id="interval">1분 ▾</button><button data-r="1W">1주</button><button data-r="1M">1개월</button><button data-r="3M">3개월</button><button data-r="1Y">1년</button></div><div id="source">데이터를 불러오는 중…</div><div id="foot"></div></main>
+<div id="shade" hidden><section><header><h3></h3><button id="dismiss" aria-label="닫기">×</button></header><div id="tabs"></div><div id="list"></div><footer><button id="reset">초기화</button><button id="apply">적용</button></footer></section></div>
+<script>
+"use strict";
+const keys=["ma5","ma20","ma60","ma120","bb","volume","obv","rsi","macd","ichi","super","profile","env","fract","ema","sar","channel","vwap","avwap","mass","mom","volosc","bbp","bbw","stoch","srsi","willr","disparity","intensity","chaikin","trix","ppo","ad","adx","atr","cci","dmi","mfi","roc","rmi"];
+const enabled=[true,true,true,true,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false];
+const labels=["이동평균선 MA5","이동평균선 MA20","이동평균선 MA60","이동평균선 MA120","볼린저 밴드","거래량","OBV","RSI","MACD","일목균형표","슈퍼트렌드","매물대분석","엔벨로프","윌리엄스 프랙탈","지수이동평균선","파라볼릭 SAR","프라이스 채널","VWAP","고정된 VWAP","매스 인덱스","모멘텀","볼륨 오실레이터","볼린저 밴드 %B","볼린저 밴드폭","스토캐스틱","스토캐스틱 RSI","윌리엄스 R","이격도","일중 강도 지수","체이킨 오실레이터","트릭스","프라이스 오실레이터","AD 라인","ADX","ATR","CCI","DMI","MFI","ROC","RMI"];
+const params=["ema","bb","bbdev","env","envpct","channel","rsi","macdfast","macdslow","macdsignal","volma","atr","adx","superatr","supermult","mom","roc","volfast","volslow","stoch","stochk","stochd","srsi","willr","disparity","intensity","trix","cci","mfi","rmi","rmimom","sarstep","sarmax"];
+const pvals=[20,20,2,20,2,20,14,12,26,9,20,14,14,10,3,10,12,5,10,14,3,3,14,14,20,21,15,20,14,20,5,.02,.2];
+function technical(bars,config,anchor){
+ const c=bars.map(x=>x.c),h=bars.map(x=>x.h),l=bars.map(x=>x.l),v=bars.map(x=>x.v),time=bars.map(x=>x.ms),n=c.length;
+ const plots={}, put=(k,...v)=>plots[k]=v, q=(k,d)=>config[k]??d, p=(k,d)=>Math.max(2,Math.min(300,Math.trunc(q(k,d))));
+ const empty=n=>new Float64Array(n).fill(NaN),ok=Number.isFinite;
+
+function sma(a,period){let out=empty(a.length);let sum=0;let valid=0;for(let i=0;i<a.length;i++){if(ok(a[i])){sum+=a[i];valid++;}if(i>=period&&ok(a[i-period])){sum-=a[i-period];valid--;}if(i>=period-1&&valid==period)out[i]=sum/period;}return out;}
+        function ema(a,period){let out=empty(a.length);let sum=0,value=NaN;let count=0;for(let i=0;i<a.length;i++){if(!ok(a[i])){sum=0;count=0;value=NaN;continue;}if(count<period){sum+=a[i];if(++count==period)value=sum/period;}else value+=(a[i]-value)*2/(period+1);out[i]=value;}return out;}
+        function wilder(a,period){let out=empty(a.length);let sum=0,value=NaN;let count=0;for(let i=0;i<a.length;i++){if(!ok(a[i])){sum=0;count=0;value=NaN;continue;}if(count<period){sum+=a[i];if(++count==period)value=sum/period;}else value=(value*(period-1)+a[i])/period;out[i]=value;}return out;}
+        function extrema(a,period,high){let out=empty(a.length);for(let i=period-1;i<a.length;i++){let value=high?-Number.MAX_VALUE:Number.MAX_VALUE;let valid=true;for(let j=i-period+1;j<=i;j++){if(!ok(a[j])){valid=false;break;}value=high?Math.max(value,a[j]):Math.min(value,a[j]);}if(valid)out[i]=value;}return out;}
+        function rsi(a,period,momentum){let g=empty(a.length),l=empty(a.length);for(let i=momentum;i<a.length;i++){let delta=a[i]-a[i-momentum];g[i]=Math.max(0,delta);l[i]=Math.max(0,-delta);}g=wilder(g,period);l=wilder(l,period);let out=empty(a.length);for(let i=0;i<a.length;i++)if(ok(g[i]))out[i]=l[i]==0?(g[i]==0?50:100):100-100/(1+g[i]/l[i]);return out;}
+        function mid(a,b){let out=empty(a.length);for(let i=0;i<a.length;i++)if(ok(a[i])&&ok(b[i]))out[i]=(a[i]+b[i])/2;return out;}
+for(let period of [5,20,60,120])put("ma"+period,sma(c,period));put("ema",ema(c,p("ema",20)));
+            let bp=p("bb",20);let mean=sma(c,bp),upper=empty(n),lower=empty(n);let multiplier=q("bbdev",2);
+            for(let i=bp-1;i<n;i++){let variance=0;for(let j=i-bp+1;j<=i;j++){let d=c[j]-mean[i];variance+=d*d;}let deviation=Math.sqrt(variance/bp)*multiplier;upper[i]=mean[i]+deviation;lower[i]=mean[i]-deviation;}put("bb",upper,mean,lower);
+            let envelope=sma(c,p("env",20)),eu=empty(n),el=empty(n);for(let i=0;i<n;i++)if(ok(envelope[i])){eu[i]=envelope[i]*(1+q("envpct",2)/100);el[i]=envelope[i]*(1-q("envpct",2)/100);}put("env",eu,envelope,el);
+            put("channel",extrema(h,p("channel",20),true),extrema(l,p("channel",20),false));
+            let tp=new Float64Array(n),range=new Float64Array(n),tr=empty(n),ad=new Float64Array(n),obv=new Float64Array(n),intensity=empty(n);let adsum=0,obvsum=0;
+            for(let i=0;i<n;i++){tp[i]=(h[i]+l[i]+c[i])/3;range[i]=h[i]-l[i];if(i>0)tr[i]=Math.max(range[i],Math.max(Math.abs(h[i]-c[i-1]),Math.abs(l[i]-c[i-1])));let mf=range[i]==0?0:(2*c[i]-h[i]-l[i])/range[i];intensity[i]=mf*v[i];adsum+=intensity[i];ad[i]=adsum;if(i>0)obvsum+=c[i]>c[i-1]?v[i]:c[i]<c[i-1]?-v[i]:0;obv[i]=obvsum;}
+            put("ad",ad);put("obv",obv);put("volume",v,sma(v,p("volma",20)));put("atr",wilder(tr,p("atr",14)));
+            let plus=empty(n),minus=empty(n),diPlus=empty(n),diMinus=empty(n),dx=empty(n);let ap=p("adx",14);let pd=0,md=0,ts=0;
+            for(let i=1;i<n;i++){let up=h[i]-h[i-1],down=l[i-1]-l[i];plus[i]=up>down&&up>0?up:0;minus[i]=down>up&&down>0?down:0;if(i<ap){pd+=plus[i];md+=minus[i];ts+=tr[i];}else{pd=pd-pd/ap+plus[i];md=md-md/ap+minus[i];ts=ts-ts/ap+tr[i];diPlus[i]=ts==0?0:100*pd/ts;diMinus[i]=ts==0?0:100*md/ts;let sum=diPlus[i]+diMinus[i];dx[i]=sum==0?0:100*Math.abs(diPlus[i]-diMinus[i])/sum;}}let adx=wilder(dx,ap);put("adx",adx);put("dmi",diPlus,diMinus,adx);
+            let r=rsi(c,p("rsi",14),1);put("rsi",r);put("rmi",rsi(c,p("rmi",20),p("rmimom",5)));
+            let f=ema(c,p("macdfast",12)),s=ema(c,p("macdslow",26)),macd=empty(n);for(let i=0;i<n;i++)if(ok(f[i])&&ok(s[i]))macd[i]=f[i]-s[i];let signal=ema(macd,p("macdsignal",9)),hist=empty(n),ppo=empty(n);for(let i=0;i<n;i++){if(ok(signal[i]))hist[i]=macd[i]-signal[i];if(ok(macd[i])&&s[i]!=0)ppo[i]=100*macd[i]/s[i];}put("macd",macd,signal,hist);put("ppo",ppo);
+            let mom=empty(n),roc=empty(n);let mp=p("mom",10),rp=p("roc",12);for(let i=0;i<n;i++){if(i>=mp)mom[i]=c[i]-c[i-mp];if(i>=rp&&c[i-rp]!=0)roc[i]=100*(c[i]/c[i-rp]-1);}put("mom",mom);put("roc",roc);
+            let vf=ema(v,p("volfast",5)),vs=ema(v,p("volslow",10)),vo=empty(n),bbp=empty(n),bbw=empty(n),disparity=empty(n);let dm=sma(c,p("disparity",20));
+            for(let i=0;i<n;i++){if(ok(vs[i])&&vs[i]!=0)vo[i]=100*(vf[i]/vs[i]-1);if(ok(mean[i])){if(upper[i]>lower[i])bbp[i]=(c[i]-lower[i])/(upper[i]-lower[i]);else bbp[i]=.5;if(mean[i]!=0)bbw[i]=100*(upper[i]-lower[i])/mean[i];}if(ok(dm[i])&&dm[i]!=0)disparity[i]=100*c[i]/dm[i];}put("volosc",vo);put("bbp",bbp);put("bbw",bbw);put("disparity",disparity);
+            let sp=p("stoch",14);let hh=extrema(h,sp,true),ll=extrema(l,sp,false),k=empty(n);for(let i=0;i<n;i++)if(ok(hh[i]))k[i]=hh[i]==ll[i]?50:100*(c[i]-ll[i])/(hh[i]-ll[i]);let sk=sma(k,p("stochk",3));put("stoch",sk,sma(sk,p("stochd",3)));
+            let rh=extrema(r,p("srsi",14),true),rl=extrema(r,p("srsi",14),false),sr=empty(n);for(let i=0;i<n;i++)if(ok(rh[i]))sr[i]=rh[i]==rl[i]?50:100*(r[i]-rl[i])/(rh[i]-rl[i]);let srk=sma(sr,3);put("srsi",srk,sma(srk,3));
+            let wp=p("willr",14);let wh=extrema(h,wp,true),wl=extrema(l,wp,false),wr=empty(n);for(let i=0;i<n;i++)if(ok(wh[i]))wr[i]=wh[i]==wl[i]?-50:-100*(wh[i]-c[i])/(wh[i]-wl[i]);put("willr",wr);
+            let ii=sma(intensity,p("intensity",21)),vv=sma(v,p("intensity",21));for(let i=0;i<n;i++)if(ok(ii[i]))ii[i]=vv[i]>0?100*ii[i]/vv[i]:NaN;put("intensity",ii);
+            let ae1=ema(ad,3),ae2=ema(ad,10),chaikin=empty(n);for(let i=0;i<n;i++)if(ok(ae2[i]))chaikin[i]=ae1[i]-ae2[i];put("chaikin",chaikin);
+            let triple=ema(ema(ema(c,p("trix",15)),p("trix",15)),p("trix",15)),trix=empty(n);for(let i=1;i<n;i++)if(ok(triple[i-1])&&triple[i-1]!=0)trix[i]=100*(triple[i]/triple[i-1]-1);put("trix",trix);
+            let cp=p("cci",20);let tm=sma(tp,cp),cci=empty(n);for(let i=cp-1;i<n;i++){let deviation=0;for(let j=i-cp+1;j<=i;j++)deviation+=Math.abs(tp[j]-tm[i]);deviation/=cp;cci[i]=deviation==0?0:(tp[i]-tm[i])/(.015*deviation);}put("cci",cci);
+            let mfp=p("mfi",14);let pos=empty(n),neg=empty(n);for(let i=1;i<n;i++){let flow=tp[i]*v[i];pos[i]=tp[i]>tp[i-1]?flow:0;neg[i]=tp[i]<tp[i-1]?flow:0;}pos=sma(pos,mfp);neg=sma(neg,mfp);let mfi=empty(n);for(let i=0;i<n;i++)if(ok(pos[i]))mfi[i]=neg[i]==0?(pos[i]==0?50:100):100-100/(1+pos[i]/neg[i]);put("mfi",mfi);
+            let e1=ema(range,9),e2=ema(e1,9),ratio=empty(n);for(let i=0;i<n;i++)if(ok(e2[i])&&e2[i]>0)ratio[i]=e1[i]/e2[i];let mass=sma(ratio,25);for(let i=0;i<n;i++)if(ok(mass[i]))mass[i]*=25;put("mass",mass);
+            let tenkan=mid(extrema(h,9,true),extrema(l,9,false)),kijun=mid(extrema(h,26,true),extrema(l,26,false)),spanA=empty(n),spanB=empty(n),chikou=empty(n);let cloudB=mid(extrema(h,52,true),extrema(l,52,false));for(let i=0;i<n;i++){if(i>=26){spanA[i]=(tenkan[i-26]+kijun[i-26])/2;spanB[i]=cloudB[i-26];}if(i+26<n)chikou[i]=c[i+26];}put("ichi",tenkan,kijun,spanA,spanB,chikou);
+            let fractHi=empty(n),fractLo=empty(n);for(let i=2;i<n-2;i++){if(h[i]>h[i-1]&&h[i]>h[i-2]&&h[i]>h[i+1]&&h[i]>h[i+2])fractHi[i]=h[i];if(l[i]<l[i-1]&&l[i]<l[i-2]&&l[i]<l[i+1]&&l[i]<l[i+2])fractLo[i]=l[i];}put("fract",fractHi,fractLo);
+            let atr=wilder(tr,p("superatr",10)),supertrend=empty(n);let prevUpper=NaN,prevLower=NaN,prevSuper=NaN;for(let i=0;i<n;i++)if(ok(atr[i])){let bu=(h[i]+l[i])/2+q("supermult",3)*atr[i],bl=(h[i]+l[i])/2-q("supermult",3)*atr[i];let u=!ok(prevUpper)||bu<prevUpper||i>0&&c[i-1]>prevUpper?bu:prevUpper;let d=!ok(prevLower)||bl>prevLower||i>0&&c[i-1]<prevLower?bl:prevLower;let up=ok(prevSuper)&&(prevSuper==prevUpper?c[i]>u:c[i]>=d);supertrend[i]=up?d:u;prevUpper=u;prevLower=d;prevSuper=supertrend[i];}put("super",supertrend);
+            let sar=empty(n);if(n>=2){let up=h[1]-h[0]>=l[0]-l[1];let af=q("sarstep",.02),step=af,cap=q("sarmax",.2),ep=up?h[0]:l[0],value=up?l[0]:h[0];for(let i=1;i<n;i++){value+=af*(ep-value);if(up){value=Math.min(value,l[i-1]);if(i>1)value=Math.min(value,l[i-2]);if(l[i]<=value){up=false;value=ep;ep=l[i];af=step;}else if(h[i]>ep){ep=h[i];af=Math.min(cap,af+step);}}else{value=Math.max(value,h[i-1]);if(i>1)value=Math.max(value,h[i-2]);if(h[i]>=value){up=true;value=ep;ep=h[i];af=step;}else if(l[i]<ep){ep=l[i];af=Math.min(cap,af+step);}}sar[i]=value;}}put("sar",sar);
+            let vwap=empty(n),avwap=empty(n);let sum=0,total=0,asum=0,atotal=0;let day="";for(let i=0;i<n;i++){let stamp=time[i],next=tradeDay(stamp);if(next!==day){sum=0;total=0;day=next;}sum+=tp[i]*v[i];total+=v[i];if(total>0)vwap[i]=sum/total;let epoch=stamp;if(anchor<=0||epoch>=anchor&&epoch>0){asum+=tp[i]*v[i];atotal+=v[i];if(atotal>0)avwap[i]=asum/atotal;}}put("vwap",vwap);put("avwap",avwap);
+return plots;
+}
+const $=s=>document.querySelector(s),post=(type,value={})=>window.webkit.messageHandlers.tzChart.postMessage({type,...value});
+const canvas=$('canvas'),g=canvas.getContext('2d'),okNum=Number.isFinite,clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const defaults=()=>({detail:true,won:true,extremes:true,adjusted:false,log:false,countdown:true,controls:true,flip:false,dates:false,
+ on:Object.fromEntries(keys.map((k,i)=>[k,enabled[i]])),cfg:Object.fromEntries(params.map((k,i)=>[k,pvals[i]])),mode:'minute',count:1,range:'1W'});
+let opt=defaults(),market='US',ticker='',live=0,fx=0,anchor=0,full=false,started=false,paused=false;
+let raw=new Map(),bars=[],plots={},day='',revision=null,before=0,more=false,selected=-1,visible=60,end=0,zoom=1;
+let serial=0,inflight=false,timer=0,failures=0,autofill=0,older=false,source='',message='',fallback=false,zone;
+const isTick=()=>opt.mode==='tick',isMinute=()=>opt.mode==='minute',asWon=()=>market==='KR'||opt.won&&fx>0;
+const getLower=k=>['volume','obv','rsi','macd'].includes(k)||keys.indexOf(k)>=19;
+const exchangeCache=new Map();
+function exParts(ms){
+ if(!exchangeCache.has(ms)){
+  if(exchangeCache.size>45000)exchangeCache.clear();
+  const d=Object.fromEntries(zone.formatToParts(ms).map(v=>[v.type,v.value]));
+  exchangeCache.set(ms,{date:[d.year,d.month,d.day].join('-'),minutes:(+d.hour%24)*60+Number(d.minute)});
+ }
+ return exchangeCache.get(ms)
+}
+function tradeDay(ms){return exParts(ms).date}
+function millis(x){
+ if(typeof x==='number'||/^\d{10,13}$/.test(x))return Number(x)*(Number(x)<1e11?1000:1);
+ let d=String(x||'').replace(' ','T').replace(/(\.\d{3})\d+/, '$1');
+ if(/^\d{4}-\d\d-\d\d$/.test(d))d+='T00:00:00';
+ if(/T/.test(d)&&!/(Z|[+-]\d\d:?\d\d)$/.test(d))d+='+09:00';
+ return Date.parse(d)
+}
+function toBar(v){
+ const ms=millis(v.minute_at||v.dt||v.timestamp||v.date),c=+v.close;
+ if(!(c>0&&okNum(c)&&ms>0&&ms<8640000000000000))return;
+ const o=+v.open||c,adj=+(v.adj_close||v.adjusted_close);
+ const id=isTick()?Number(v.archive_index):ms;
+ if(!okNum(id))return;
+ return {id,ms,o,c,h:Math.max(+v.high||c,o,c),l:Math.min(+v.low||c,o,c),v:Math.max(0,+v.volume||0),adj,
+ gap:!!v.gap_before,ticks:v.tick_received??v.tick_count,total:v.tick_count,one:v.tick_count===1&&!!v.complete}
+}
+function rebuild(){
+ const prev=end<bars.length&&end>0?bars[end-1].id:null,mark=bars[selected]?.id;
+ let out=[];
+ for(let b of [...raw.values()].sort((a,b)=>a.id-b.id)){
+  if(opt.adjusted&&b.adj>0){let r=b.adj/b.c;b={...b,o:b.o*r,h:b.h*r,l:b.l*r,c:b.adj}}
+  if(isMinute()&&opt.count>1){
+   let stamp=b.ms-(exParts(b.ms).minutes%opt.count)*60000;
+   let prev=out[out.length-1];
+   if(prev&&prev.ms===stamp){prev.c=b.c;prev.l=Math.min(prev.l,b.l);prev.h=Math.max(prev.h,b.h);prev.v+=b.v;continue}
+   b={...b,ms:stamp,id:stamp}
+  }
+  out.push(b)
+ }
+ bars=out;
+ selected=mark===undefined?-1:bars.findIndex(x=>x.id===mark);
+ end=prev===null?bars.length:bars.findIndex(x=>x.id===prev)+1||bars.length;
+ plots=technical(bars,opt.cfg,anchor);paint()
+}
+function schedule(delay){
+ clearTimeout(timer);
+ if(!paused&&!document.hidden&&started)timer=setTimeout(()=>load(false),delay)
+}
+function load(old){
+ if(inflight||paused||document.hidden||!started||old&&(!more||!before))return;
+ clearTimeout(timer);inflight=true;older=old;
+ const q={serial:++serial,mode:fallback?'day':opt.mode,range:fallback?'1D':opt.range,count:opt.count};
+ if(old){q.before=before;if(isTick())q.day=day}
+ else if(isMinute()&&raw.size&&!fallback)q.after=Math.max(0,Math.max(...raw.keys())-120000);
+ post('load',q)
+}
+function received(packet){
+ if(packet.serial!==serial)return;
+ inflight=false;
+ let data=packet.data;
+ if(!data||!Array.isArray(data.candles)){
+  if(!older&&isMinute()&&!raw.size&&!fallback&&packet.missing){
+   fallback=true;load(false);return
+  }
+  failures++;message='차트 조회 실패 · 다시 시도 중';paint();schedule(Math.min(60000,3000*Math.pow(2,Math.min(failures,5))));return
+ }
+ failures=0;
+ if(isTick()&&((day&&day!==data.day)||(revision!=null&&data.revision!==revision))){
+  raw.clear();bars=[];selected=-1;end=0;before=0
+ }
+ if(isTick()){revision=data.revision;day=data.day||''}
+ if(!isTick()&&!isMinute()||fallback)raw.clear();
+ let count=raw.size,changed=false;
+ for(const v of data.candles){
+  const b=toBar(v);if(!b)continue;
+  const prev=raw.get(b.id);
+  if(!prev||Object.keys(b).some(k=>!Object.is(b[k],prev[k]))){raw.set(b.id,b);changed=true}
+ }
+ if(isTick()){before=raw.size?Math.min(...raw.keys()):0;more=before>0}
+ else if(isMinute()&&!fallback){
+  if(!before||older){before=Number(data.before)||(raw.size?Math.min(...raw.keys()):0);more=!!(data.has_more||data.provider_more)}
+  else if(data.provider_more)more=true;
+ }
+ if(older&&raw.size===count&&!data.provider_more)more=false;
+ source=String(data.source||(isTick()?'서버 저장 실제 체결':isMinute()?'서버 저장 1분봉':'일봉'));
+ if(fallback)source+=' · 기본 차트';
+ message=raw.size?'':data.loading?'과거 차트를 불러오는 중…':isTick()?'저장된 체결을 기다리고 있습니다':'표시할 봉이 없습니다';
+ if(changed||!raw.size||!isMinute()&&!isTick())rebuild();else paint();
+ if(more&&before&&raw.size>count&&bars.length<120&&autofill<5){
+  autofill++;timer=setTimeout(()=>load(true),500)
+ }else schedule(isTick()?1000:isMinute()&&!fallback?3000:30000)
+}
+function pick(mode,count,range){
+ opt.mode=mode;opt.count=count;opt.range=range;
+ if(isTick())opt.detail=true;
+ raw.clear();bars=[];plots={};selected=-1;visible=60;end=0;zoom=1;
+ day='';revision=null;more=false;before=0;autofill=0;fallback=false;
+ failures=0;serial++;inflight=false;source='';message='데이터를 불러오는 중…';
+ clearTimeout(timer);save();hide();paint();load(false)
+}
+function save(){post('save',{settings:JSON.stringify(opt),anchor})}
+window.tzReceive=function(m){
+ if(m.type==='data')return received(m);
+ if(m.type==='init'){
+  ticker=m.ticker;market=m.market;anchor=+m.anchor||0;
+  zone=new Intl.DateTimeFormat('en-US',{timeZone:market==='KR'?'Asia/Seoul':'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  try{const x=JSON.parse(m.settings);opt={...defaults(),...x,on:{...defaults().on,...x.on},cfg:{...defaults().cfg,...x.cfg}}}catch(e){}
+  started=true;message='데이터를 불러오는 중…';
+ }
+ if(m.type==='init'||m.type==='quote'){
+  live=+m.price||0;fx=+m.fx||0;paused=!m.active;
+  if(paused)clearTimeout(timer);
+  else if(!inflight&&(!timer||m.type==='init'||m.resume))load(false)
+ }
+ if(m.type==='expand')full=m.full;
+ paint()
+};
+document.addEventListener('visibilitychange',()=>{clearTimeout(timer);if(!document.hidden)load(false)});
+window.addEventListener('resize',()=>paint());
+setInterval(()=>{if(started&&!paused&&!document.hidden&&opt.countdown&&isMinute()&&bars.length&&end===bars.length)paint()},1000);
+
+const palette=['#21be85','#ef5786','#f2a63a','#a85eeb','#40a4e2'],grid='#2b2b32',muted='#90909b';
+const ink=(k,j=0)=>palette[Math.abs(([...k].reduce((n,v)=>(Math.imul(31,n)+v.charCodeAt(0))|0,0)+j)|0)%5];
+const pretty=n=>!okNum(n)?'–':Math.abs(n)>=1e6?(n/1e6).toFixed(2)+'M':Math.abs(n)>=1e4?(n/1e3).toFixed(1)+'K':n.toFixed(2);
+const price=n=>asWon()?Math.round(n*(market==='US'?fx:1)).toLocaleString('en-US'):'$'+n.toFixed(n>=1?2:4);
+const stamp=ms=>new Date(ms+32400000).toISOString().slice(5,19).replace('T',' ').replace('-','/');
+const label=k=>labels[keys.indexOf(k)];
+function line(x,y,x2,y2,c){g.strokeStyle=c;g.lineWidth=1;g.beginPath();g.moveTo(x,y);g.lineTo(x2,y2);g.stroke()}
+function box(x,y,w,h,c){g.fillStyle=c;g.fillRect(x,y,w,h)}
+function txt(s,x,y,color,size=10,width=1000){g.fillStyle=color;g.font=size+'px -apple-system,system-ui,sans-serif';g.fillText(s,x,y,width)}
+let bounds={},lastHeight=0;
+function paint(){
+ if(!started)return;
+ let lower=keys.filter(k=>getLower(k)&&opt.on[k]&&(opt.detail||k==='volume'));
+ let upper=keys.filter(k=>!getLower(k)&&opt.on[k]&&(opt.detail||k==='ma5'||k==='ma20'));
+ $('#detail').textContent=(opt.detail?'✓ ':'')+'자세한 차트';
+ $('#money').hidden=market==='KR';$('#money').textContent=asWon()?'원':'$';
+ $('#expand').textContent=full?'×':'⤢';$('nav').hidden=!opt.controls;
+ $('#interval').textContent=(isTick()?opt.count+'틱':isMinute()?opt.count+'분':'일봉')+' ▾';
+ document.querySelectorAll('[data-r]').forEach(b=>b.classList.toggle('chosen',opt.mode==='day'&&opt.range===b.dataset.r));
+ $('#source').textContent=ticker+' · '+(source||'차트')+(bars.length?' · '+bars.length.toLocaleString()+'개 봉':'');
+ $('#foot').textContent=message||(selected>=0&&bars[selected]?stamp(bars[selected].ms)+' KST · 거래량 '+bars[selected].v.toLocaleString():'두 손가락 확대 · 좌우 이동 · 길게 눌러 VWAP 기준 지정');
+ const W=canvas.clientWidth;
+ if(W<40)return;
+ let main=opt.detail?360:300-96*lower.length;
+ if(full)main=Math.max(224,innerHeight-186-lower.length*96);
+ const H=main+lower.length*96,ratio=Math.min(3,devicePixelRatio||1,Math.sqrt(14000000/(W*H)));
+ if(canvas.width!==Math.round(W*ratio)||canvas.height!==Math.round(H*ratio)){
+  canvas.width=Math.round(W*ratio);canvas.height=Math.round(H*ratio);canvas.style.height=H+'px'
+ }
+ const height=$('main').offsetHeight;
+ if(!full&&lastHeight!==height){lastHeight=height;post('height',{height})}
+ g.setTransform(ratio,0,0,ratio,0,0);box(0,0,W,H,'#16161b');
+ if(!bars.length){txt(message||'데이터를 불러오는 중…',10,main/2,muted,13,W-20);return}
+ end=clamp(end,Math.min(bars.length,visible),bars.length);
+ const start=Math.max(0,end-visible),count=end-start,b=bars[end-1],idx=selected>=start&&selected<end?selected:end-1;
+ const L=6,T=38,B=main-30,up=opt.flip?'#27be88':'#f33f59',dn=opt.flip?'#f33f59':'#4588f2';
+ let low=start,high=start;
+ for(let i=start;i<end;i++){if(bars[i].h>bars[high].h)high=i;if(bars[i].l<bars[low].l)low=i}
+ const last=end===bars.length&&live>0&&!isTick()&&!opt.adjusted?live:b.c;
+ let lo=Math.min(last,bars[low].l),hi=Math.max(last,bars[high].h);
+ const log=opt.log&&lo>0,f=log?Math.log:x=>x,rev=log?Math.exp:x=>x;
+ let mid=(f(lo)+f(hi))/2,span=Math.max(f(hi)-f(lo),log?.005:Math.max(1e-6,Math.abs(hi)*.005))*1.12/zoom;
+ lo=mid-span/2;hi=mid+span/2;g.font='10px -apple-system,system-ui,sans-serif';
+ const R=W-Math.min(W*.36,Math.max(66,g.measureText(price(rev(hi))).width+12,g.measureText(price(rev(lo))).width+12));
+ const step=(R-L)/count,x=i=>L+(i-start+.5)*step,y=p=>B-(f(p)-lo)*(B-T)/span;
+ bounds={R,L,T,B,H,step,start,count};$('#axis').style.width=(W-R)+'px';
+ for(let i=0;i<=4;i++){let yy=T+(B-T)*i/4;line(L,yy,R,yy,grid);txt(price(rev(hi-span*i/4)),R+5,yy+4,muted,10,W-R-7)}
+ for(let i=0;i<4;i++){
+  let xx=L+(R-L)*i/3,t=stamp(bars[start+Math.round((count-1)*i/3)].ms);
+  line(xx,T,xx,H-30,grid);txt(opt.mode==='day'?t.slice(0,5):t.slice(6,isTick()?14:11),clamp(xx-16,L,R-38),H-10,muted,9)
+ }
+ let pos=L;
+ for(let k of upper){if(k==='profile'||pos+50>R)continue;let s=label(k);txt(s,pos,16,ink(k),9);pos+=g.measureText(s).width+10}
+ function path(values,Y,col,dots){
+  g.beginPath();g.strokeStyle=col;g.lineWidth=1.15;let ready=false;
+  for(let i=start;i<end;i++){
+   let yy=Y(values[i]);if(!okNum(yy)){ready=false;continue}
+   if(dots){box(x(i)-1.5,yy-1.5,3,3,col);continue}
+   if(ready&&!bars[i].gap)g.lineTo(x(i),yy);else g.moveTo(x(i),yy);ready=true
+  }g.stroke()
+ }
+ g.save();g.beginPath();g.rect(L,T,R-L,B-T);g.clip();
+ for(let i=start;i<end;i++){
+  let a=bars[i],xx=x(i)-step/2;
+  if(a.gap){line(xx,T,xx,B,'#d89739');txt('수집 공백',xx+2,T+10,'#d89739',8)}
+  else if(opt.dates&&i>start&&tradeDay(a.ms)!==tradeDay(bars[i-1].ms))line(xx,T,xx,B,'#585866')
+ }
+ if(upper.includes('profile')){
+  let vol=Array(24).fill(0),mn=bars[low].l,sp=Math.max(bars[high].h-mn,1e-9)/24;
+  for(let i=start;i<end;i++){let a=bars[i];vol[clamp(Math.floor(((a.h+a.l+a.c)/3-mn)/sp),0,23)]+=a.v}
+  const max=Math.max(1,...vol);
+  vol.forEach((v,i)=>{let yy=y(mn+sp*i);box(L,yy,(R-L)*.55*v/max,y(mn+sp*(i+1))-yy,'#428cdb44')})
+ }
+ if(upper.includes('ichi')){
+  const [,,a,d]=plots.ichi;
+  for(let i=start+1;i<end;i++)if([a[i-1],d[i-1],a[i],d[i]].every(okNum)){
+   g.beginPath();g.moveTo(x(i-1),y(a[i-1]));g.lineTo(x(i),y(a[i]));g.lineTo(x(i),y(d[i]));g.lineTo(x(i-1),y(d[i-1]));g.closePath();g.fillStyle=(a[i]>d[i]?up:dn)+'33';g.fill()
+  }
+ }
+ if(opt.detail)for(let i=start;i<end;i++){
+  let a=bars[i],o=a.one&&!a.gap&&i?bars[i-1].c:a.o,col=a.c>=o?up:dn,w=Math.max(1,step*.66);
+  if(!a.one)line(x(i),y(a.h),x(i),y(a.l),col);
+  box(x(i)-w/2,Math.min(y(a.c),y(o)),w,Math.max(1,Math.abs(y(a.c)-y(o))),col)
+ }
+ else path(bars.map(v=>v.c),y,'#398ff8');
+ for(const k of upper)(plots[k]||[]).forEach((v,j)=>path(v,y,ink(k,j),k==='sar'||k==='fract'));
+ const accent=b.c>=b.o?up:dn;
+ line(L,y(last),R,y(last),accent);
+ if(selected>=start&&selected<end){
+  line(x(idx),T,x(idx),B,'#ddd');line(L,y(bars[idx].c),R,y(bars[idx].c),muted)
+ }
+ g.restore();let by=clamp(y(last),T+10,B-10);
+ box(R,by-10,W-R,20,accent);txt(price(last),R+4,by+4,'white',10,W-R-6);
+ if(opt.extremes)for(let i of [high,low]){
+  let v=i===high?bars[i].h:bars[i].l;
+  if(y(v)>=T&&y(v)<=B)txt((i===high?'고 ':'저 ')+price(v),clamp(x(i),L,R-62),clamp(y(v)+(i===high?-4:11),T+9,B),i===high?up:dn,9)
+ }
+ if(selected>=start&&selected<end){
+  const a=bars[idx];txt('시 '+price(a.o)+'  고 '+price(a.h)+'  저 '+price(a.l)+'  종 '+price(a.c),L,31,'#ccc',9,W-10)
+ }
+ if(opt.countdown&&end===bars.length&&opt.mode!=='day'){
+  const left=Math.max(0,Math.ceil((b.ms+opt.count*60000-Date.now())/1000));
+  txt(isTick()?(b.ticks??0)+'/'+(b.total||opt.count)+'틱':String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0'),R+4,16,muted,10)
+ }
+ lower.forEach((k,m)=>{
+  const series=plots[k],panel=B+m*96,t=panel+20,bottom=panel+86;
+  let min=Infinity,max=-Infinity;
+  for(let a of series)for(let i=start;i<end;i++)if(okNum(a[i])){min=Math.min(min,a[i]);max=Math.max(max,a[i])}
+  if(!okNum(min)){min=0;max=1}
+  if(['rsi','rmi','mfi','stoch','srsi'].includes(k)){min=0;max=100}
+  else if(k==='willr'){min=-100;max=0}
+  else if(k==='volume'){min=0;max=Math.max(max,1)}
+  else if(['macd','mom','roc','ppo','chaikin','trix','intensity','volosc'].includes(k)){min=Math.min(0,min);max=Math.max(0,max)}
+  if(min===max){min--;max++}
+  const Y=v=>bottom-(v-min)*(bottom-t)/(max-min);
+  line(L,panel,R,panel,grid);txt(label(k)+'  '+pretty(series[0][idx]),L,panel+13,ink(k),9);
+  txt(pretty(max),R+4,t+5,muted,9);txt(pretty(min),R+4,bottom,muted,9);
+  if(max===100&&min===0)for(let v of [30,70])line(L,Y(v),R,Y(v),'#454553');
+  if(min<0&&max>0)line(L,Y(0),R,Y(0),'#454553');
+  series.forEach((a,j)=>{
+   if((k==='volume'&&j===0)||(k==='macd'&&j===2)){
+    for(let i=start;i<end;i++)if(okNum(a[i])){
+     let pos=k==='volume'?bars[i].c>=bars[i].o:a[i]>=0;
+     box(x(i)-step*.33,Math.min(Y(a[i]),Y(0)),Math.max(1,step*.66),Math.abs(Y(a[i])-Y(0)),pos?up:dn)
+    }
+   }else path(a,Y,ink(k,j))
+  })
+ })
+}
+
+function add(tag,parent,txt=''){let e=document.createElement(tag);e.textContent=txt;parent.appendChild(e);return e}
+function btn(parent,label,active,fn){let b=add('button',parent,label);b.classList.toggle('chosen',active);b.onclick=fn;return b}
+function hide(){$('#shade').hidden=true}
+function sheet(title,settings){
+ $('h3').textContent=title;$('#list').replaceChildren();$('#tabs').replaceChildren();
+ $('footer').hidden=!settings;$('#shade').hidden=false;
+}
+$('#dismiss').onclick=hide;
+$('#shade').onclick=e=>{if(e.target===$('#shade'))hide()};
+$('#interval').onclick=()=>{
+ sheet('봉 간격',false);
+ for(const [mode,periods,name] of [['minute',[1,3,5,10,30,60,120,240],'분'],['tick',[1,10,30,60,120],'틱']]){
+  add('h4',$('#list'),name+'봉');let row=add('div',$('#list'));row.className='choices';
+  for(let n of periods)btn(row,n+name,opt.mode===mode&&opt.count===n,()=>pick(mode,n,opt.range))
+ }
+};
+document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>pick('day',1,b.dataset.r));
+const sets={bb:'bb bbdev',bbp:'bb bbdev',bbw:'bb bbdev',volume:'volma',macd:'macdfast macdslow macdsignal',ppo:'macdfast macdslow macdsignal',super:'superatr supermult',env:'env envpct',sar:'sarstep sarmax',volosc:'volfast volslow',stoch:'stoch stochk stochd',dmi:'adx',rmi:'rmi rmimom'};
+const desc={bbdev:'표준편차',envpct:'폭 %',volma:'평균 기간',macdfast:'단기',macdslow:'장기',macdsignal:'시그널',superatr:'ATR',supermult:'배수',sarstep:'가속',sarmax:'최대',volfast:'단기',volslow:'장기',stochk:'K',stochd:'D',rmimom:'모멘텀'};
+const general={extremes:'고가 · 저가 표시',adjusted:'수정주가 적용 (제공 시)',log:'로그 눈금',countdown:'봉 마감 카운트',controls:'이동 버튼 표시',flip:'상승 녹색 · 하락 빨강',dates:'거래일 구분선'};
+let draft;
+function settings(tab){
+ sheet('차트 설정',true);
+ ['주 지표','보조 지표','일반'].forEach((t,i)=>btn($('#tabs'),t,tab===i,()=>settings(i)));
+ let list=$('#list');
+ for(let k of tab===2?Object.keys(general):keys.filter(x=>getLower(x)===(tab===1))){
+  let target=tab===2?draft:draft.on,row=add('label',list),c=add('input',row);
+  c.type='checkbox';c.checked=target[k];add('span',row,tab===2?general[k]:label(k));
+  let group=(sets[k]||(params.includes(k)?k:'')).split(' ').filter(Boolean);
+  let div=add('div',list);div.className='settings';div.hidden=!target[k]||!group.length;
+  c.onchange=()=>{target[k]=c.checked;div.hidden=!c.checked||!group.length};
+  for(let name of group){
+   const span=add('span',div);add('small',span,desc[name]||'기간');
+   let el=add('input',span),fraction=['sarstep','sarmax','bbdev','supermult','envpct'].includes(name);
+   el.type='number';el.step=fraction?.01:1;el.min=fraction?.01:2;el.max=300;el.value=draft.cfg[name];
+   el.onchange=()=>{let val=Number(el.value)||draft.cfg[name];el.value=draft.cfg[name]=clamp(fraction?val:Math.round(val),+el.min,+el.max)}
+  }
+ }
+ list.scrollTop=0
+}
+$('#prefs').onclick=()=>{draft=JSON.parse(JSON.stringify(opt));settings(0)};
+$('#reset').onclick=()=>{draft={...defaults(),mode:opt.mode,count:opt.count,range:opt.range,detail:opt.detail,won:opt.won};settings(0)};
+$('#apply').onclick=()=>{opt=draft;hide();save();rebuild()};
+$('#money').onclick=()=>{opt.won=!opt.won;save();paint()};
+$('#detail').onclick=()=>{opt.detail=!opt.detail;if(isTick())pick('minute',1,opt.range);else{save();paint()}};
+$('#expand').onclick=()=>post('expand',{full:!full});
+function move(e){
+ end=clamp(e,Math.min(visible,bars.length),bars.length);selected=-1;
+ if(end<=visible+3&&more&&!failures)load(true);
+ paint()
+}
+function reset(){zoom=1;visible=60;move(bars.length)}
+$('#auto').onclick=reset;$('#latest').onclick=()=>move(bars.length);
+$('#left').onclick=()=>move(end-Math.max(1,Math.round(visible/3)));$('#right').onclick=()=>move(end+Math.max(1,Math.round(visible/3)));
+let points=new Map(),startGesture,hold,lastTap=0;
+function distance(){let [a,b]=Array.from(points.values());return Math.hypot(a.x-b.x,a.y-b.y)}
+function target(x){return clamp(bounds.start+Math.floor((x-bounds.L)/bounds.step),bounds.start,end-1)}
+function point(e){const r=canvas.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top}}
+function scaleX(factor){
+ let a=startGesture;
+ visible=clamp(Math.round(a.visible/Math.max(.01,factor)),12,Math.max(12,bars.length));
+ move(a.end===bars.length?a.end:a.end+Math.round((visible-a.visible)*(1-a.pivot)))
+}
+$('#axis').onpointerdown=canvas.onpointerdown=e=>{
+ if(!bars.length)return;
+ let p=point(e);points.set(e.pointerId,p);canvas.setPointerCapture(e.pointerId);clearTimeout(hold);
+ const action=points.size>1?'pinch':p.x>=bounds.R?'price':p.y>=bounds.H-30?'time':'pan';
+ startGesture={...p,action,visible:Math.min(visible,bars.length),end,zoom,step:bounds.step,pivot:clamp((p.x-bounds.L)/(bounds.R-bounds.L),0,1),dist:points.size>1?Math.max(1,distance()):1};
+ if(action==='pan')hold=setTimeout(()=>{
+  selected=target(p.x);if(!bars[selected])return;
+  startGesture.moved=true;anchor=bars[selected].ms;opt.on.avwap=true;opt.detail=true;save();rebuild()
+ },650)
+};
+canvas.onpointermove=e=>{
+ if(!points.has(e.pointerId)||!startGesture)return;
+ let p=point(e);points.set(e.pointerId,p);let a=startGesture,dx=p.x-a.x,dy=p.y-a.y;
+ if(!a.moved&&Math.hypot(dx,dy)<4)return;
+ a.moved=true;clearTimeout(hold);
+ if(points.size===2)scaleX(distance()/a.dist);
+ else if(a.action==='time')scaleX(Math.exp(dx/160));
+ else if(a.action==='price'){zoom=clamp(a.zoom*Math.exp(-dy/160),.25,10);paint()}
+ else if(a.action==='pan')move(a.end-Math.round(dx/a.step))
+};
+canvas.onpointerup=e=>{
+ if(!points.has(e.pointerId))return;
+ let a=startGesture;clearTimeout(hold);points.delete(e.pointerId);
+ if(!points.size&&a&&!a.moved&&a.action!=='pinch'){
+  if(Date.now()-lastTap<290){reset();lastTap=0}
+  else{lastTap=Date.now();selected=target(a.x);paint()}
+ }
+ if(!points.size)startGesture=null
+};
+canvas.onpointercancel=()=>{points.clear();startGesture=null;clearTimeout(hold)};
+post('ready');
+
+</script></body></html>
+
+"""####
+
+
 private struct PopularScreen: View {
     @ObservedObject var store: StockStore
     private let kinds = [("rise", "급상승"), ("fall", "급하락"), ("popular", "인기"), ("volume", "거래량"), ("dollar", "거래대금")]
