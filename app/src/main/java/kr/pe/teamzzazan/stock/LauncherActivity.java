@@ -32,8 +32,8 @@ import android.provider.Settings;
 import java.nio.file.Files;
 import java.util.Locale;
 public final class LauncherActivity extends Activity {
- // Update delivery is independent from the market-data API server.
- private static final String BASE="https://teamzzazan.xyz:8080";
+ // Update downloads can fall back to 443. Market data always uses this HTTPS origin.
+ static final String BASE="https://teamzzazan.xyz:8080";
  private final Handler ui=new Handler(Looper.getMainLooper());
  private final ExecutorService worker=Executors.newSingleThreadExecutor();
  private volatile AppModule app;
@@ -214,6 +214,14 @@ private static final class ShellRuntime {
    if(name.startsWith("src/")&&(!name.endsWith(".java")||name.endsWith("/AppModule.java")||name.endsWith("/RemoteActivity.java")||name.endsWith("/LauncherActivity.java")||name.endsWith("/ShellRuntime.java")))throw new SecurityException("reserved source");
    out.getParentFile().mkdirs();long length=0;try(OutputStream output=new FileOutputStream(out)){int n;while((n=in.read(b))!=-1){length+=n;total+=n;if(total>33554432L||(name.startsWith("src/")&&length>2097152L))throw new SecurityException("bundle size");output.write(b,0,n);}}
   }}
+  // Old signed bundles embed the retired market host. Bind only known first-party
+  // URL literals in the temporary compiler input; never modify the verified archive.
+  for(String entry:names)if(entry.startsWith("src/")&&entry.endsWith(".java")){
+   Path source=new File(work,entry).toPath();
+   String input=new String(Files.readAllBytes(source),"UTF-8");
+   String bound=bindMarketOrigin(input);
+   if(!input.equals(bound))Files.write(source,bound.getBytes("UTF-8"));
+  }
   File jar=new File(work,"android.jar"),lambda=new File(work,"lambda-stubs.jar");copyAsset(c,"compiler/android.jar",jar);Files.write(lambda.toPath(),Base64.decode(LAMBDA_JAR,Base64.DEFAULT));
   Files.write(new File(src,"kr/pe/teamzzazan/stock/AppModule.java").toPath(), API_SOURCE.getBytes("UTF-8"));
   Files.write(new File(src,"kr/pe/teamzzazan/stock/RemoteActivity.java").toPath(), REMOTE_SOURCE.getBytes("UTF-8"));
@@ -228,8 +236,19 @@ private static final class ShellRuntime {
   if(!work.renameTo(saved))throw new IOException("save compiled app");
   p.update(90);return readBuild(saved,m);
  }
+ static String bindMarketOrigin(String input){
+  String output=input;
+  for(String host:new String[]{"teamzzazan.p-e.kr:8080","kemonofurrybest.com:23052","45.207.58.17:8080","teamzzazan.xyz:8080"}){
+   for(String scheme:new String[]{"http://","https://","ws://","wss://"}){
+    String from="\""+scheme+host;
+    String to="\""+(scheme.startsWith("ws")?"wss://teamzzazan.xyz:8080":LauncherActivity.BASE);
+    if(!from.equals(to))output=output.replace(from+"\"",to+"\"").replace(from+"/",to+"/");
+   }
+  }
+  return output;
+ }
  private static File savedBuild(Context c,JSONObject m)throws Exception{
-  String fingerprint="saved-build-v1\n"+android.os.Build.VERSION.SDK_INT+"\n"+c.getPackageManager().getPackageInfo(c.getPackageName(),0).lastUpdateTime+"\n"+API_SOURCE+REMOTE_SOURCE+LAMBDA_JAR;
+  String fingerprint=LauncherActivity.BASE+"|saved-build-v2\n"+android.os.Build.VERSION.SDK_INT+"\n"+c.getPackageManager().getPackageInfo(c.getPackageName(),0).lastUpdateTime+"\n"+API_SOURCE+REMOTE_SOURCE+LAMBDA_JAR;
   MessageDigest md=MessageDigest.getInstance("SHA-256");String key=hex(md.digest(fingerprint.getBytes("UTF-8")));
   File root=new File(c.getFilesDir(),"compiled-apps/"+key);if(!root.isDirectory()&&!root.mkdirs())throw new IOException("saved build directory");
   return new File(root,m.getString("sha256").toLowerCase(Locale.US));

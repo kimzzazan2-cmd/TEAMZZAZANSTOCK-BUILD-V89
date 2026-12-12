@@ -10,8 +10,8 @@ android {
         applicationId = "kr.pe.teamzzazan.stock"
         minSdk = 24
         targetSdk = 35
-        versionCode = 91
-        versionName = "V91-update-host-fix"
+        versionCode = 92
+        versionName = "V92-xyz-8080"
     }
 
     signingConfigs {

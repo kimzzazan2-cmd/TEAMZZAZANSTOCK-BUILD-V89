@@ -70,7 +70,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="teamzzazan.p-e.kr"
+                    android:host="teamzzazan.xyz"
                     android:port="8080" />
             </intent-filter>
         </activity>
