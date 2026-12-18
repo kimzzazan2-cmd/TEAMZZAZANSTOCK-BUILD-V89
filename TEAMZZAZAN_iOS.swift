@@ -5,7 +5,7 @@ import SafariServices
 import Security
 
 // TEAMZZAZAN iOS native, iOS 16+. Add this file to a new SwiftUI iOS App target.
-// Android source: LauncherActivity(3).java; server: supplied app.py.
+// iOS V129 • LauncherActivity + V125, V127 and V129 server contracts.
 // The existing server selects its native depth and Open API using an Android User-Agent.
 // Until it has an iOS native selector, only these native endpoints use the same selector.
 private enum Theme {
@@ -137,6 +137,8 @@ private enum TradeKey {
     @Published var communitySort = "popular"
     @Published var account: [String: Any] = [:]
     @Published var accountMarket = "US"
+    @Published var resumeDeadline: Date?
+    private var resumeKey = ""
     @Published var halt: [String: Any] = [:]
     @Published var favorites: [[String: Any]] = []
     @Published var favorite = false
@@ -150,7 +152,43 @@ private enum TradeKey {
     @Published var ticks: [[String: Any]] = []
     private var generation = 0
     private var running = false
-    private var quoteInFlight = false
+    private var quoteFlight: UUID?
+    private var loopID = UUID()
+    private var expiry: Task<Void, Never>?
+    private var auxiliary: Task<Void, Never>?
+    @Published var focus = false
+    @Published var saver = UserDefaults.standard.bool(forKey:"data_saver") {
+        didSet { UserDefaults.standard.set(saver, forKey:"data_saver") }
+    }
+    @Published var recent = UserDefaults.standard.array(forKey:"recent129") as? [[String:String]] ?? []
+    var band: [String:Any] {
+        let b = quote.object("overnight_price_band")
+        let now = Date().timeIntervalSince1970 * 1000
+        guard !kr, b.flag("enabled"), b.flag("calculated"), b.flag("available"),
+              b.number("revision129") == 129, b.string("symbol128").uppercased() == code,
+              b.number("valid_from_ms128") <= now, now < b.number("valid_until_ms128"),
+              b.number("upper_limit") > b.number("lower_limit"), b.number("lower_limit") >= 0,
+              b["lower_limit"] is NSNumber else { return [:] }
+        return b
+    }
+    private func trackDepth(_ depth: [String:Any]) {
+        expiry?.cancel()
+        guard !kr, depth.string("depth_session_v127") != "CLOSED" else { return }
+        let ms = depth.flag("depth_policy_v127") ? max(300, depth.number("valid_for_ms_v127")+250) : 4000
+        let token = generation
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(min(ms, 120000)*1_000_000)) } catch { return }
+            guard !Task.isCancelled, let self = self, self.generation == token else { return }
+            self.clearDepth()
+        }
+    }
+    private func clearDepth() {
+        book = [:]; lastBook = [:]; lastTiers = []
+        var q = quote
+        q.removeValue(forKey:"order_book"); q.removeValue(forKey:"order_book_tiers")
+        q.removeValue(forKey:"order_book_source")
+        quote = q; lastQuote = q
+    }
     private var fxInFlight = false
     private var lastFx: Date = .distantPast
     private var lastHalt: Date = .distantPast
@@ -172,36 +210,59 @@ private enum TradeKey {
         let nextMarket = item.string("market", "US").uppercased()
         guard !symbol.isEmpty, ["US", "KR"].contains(nextMarket) else { return }
         generation += 1
+        expiry?.cancel(); quoteFlight = nil
+        recent.removeAll { $0["code"] == symbol && $0["market"] == nextMarket }
+        recent.insert(["code":symbol,"market":nextMarket,"name":item.string("name",symbol)], at:0)
+        recent = Array(recent.prefix(30))
+        UserDefaults.standard.set(recent,forKey:"recent129")
         market = nextMarket; code = symbol; name = item.string("name", symbol)
         price = 0; base = 0; quote = [:]; book = [:]; ticks = []
         lastQuote = [:]; lastBook = [:]; lastTiers = []
         stockInfo = [:]; surge = [:]; events = [:]; community = [:]; halt = [:]; priceZone = [:]
+        resumeDeadline = nil; resumeKey = ""
         tab = "quote"; error = ""; lastReceipt = nil
         Task { await refreshSymbol(); await loadFavorites() }
     }
     func start() async {
         guard !running else { return }
         running = true
-        await refreshSymbol(); await loadFavorites(); await refreshTab()
-        while running {
-            let snapshot = generation
-            await refreshQuote(snapshot)
-            if Date().timeIntervalSince(lastFx) >= 0.5 { await refreshFX() }
-            if market == "US", Date().timeIntervalSince(lastHalt) > 2 { await refreshHalt() }
-            if Date().timeIntervalSince(lastAlerts) > 2 { await refreshAlerts() }
-            try? await Task.sleep(nanoseconds: UInt64(market == "US" ? 700_000_000 : 2_500_000_000))
+        let id = UUID()
+        loopID = id
+        auxiliary = Task {
+            await refreshSymbol()
+            guard id == loopID else { return }
+            await loadFavorites(); await refreshTab()
+            while id == loopID && !Task.isCancelled {
+                await refreshFX()
+                if market == "US", Date().timeIntervalSince(lastHalt) > 2 { await refreshHalt() }
+                if Date().timeIntervalSince(lastAlerts) > (saver ? 10 : 2) { await refreshAlerts() }
+                try? await Task.sleep(nanoseconds: saver ? 2_000_000_000 : 500_000_000)
+            }
+        }
+        defer { if id == loopID { stop() } }
+        while id == loopID && !Task.isCancelled {
+            await refreshQuote(generation)
+            try? await Task.sleep(nanoseconds: kr ? 2_500_000_000 : (saver ? 2_000_000_000 : 500_000_000))
         }
     }
-    func stop() { running = false }
+    func stop() {
+        running = false; loopID = UUID(); auxiliary?.cancel(); auxiliary = nil
+        generation += 1; quoteFlight = nil; expiry?.cancel()
+        if !kr { clearDepth(); quote.removeValue(forKey:"overnight_price_band") }
+    }
     private func accept(_ data: [String: Any], _ snapshot: Int) {
         guard snapshot == generation else { return }
         if !kr { mergeTicks(data) }
         var merged = data
-        if !kr && merged.rows("order_book_tiers").isEmpty && !lastTiers.isEmpty {
-            merged["order_book_tiers"] = lastTiers
-        }
-        if merged.object("order_book").isEmpty && !lastBook.isEmpty {
-            merged["order_book"] = lastBook
+        if !kr {
+            let depth = data.object("order_book")
+            if depth.flag("depth_policy_v127") || !depth.isEmpty || !data.rows("order_book_tiers").isEmpty {
+                book = depth; lastBook = depth; lastTiers = data.rows("order_book_tiers")
+                trackDepth(depth)
+            } else {
+                merged["order_book_tiers"] = lastTiers
+                merged["order_book"] = lastBook
+            }
         }
         quote = merged; lastQuote = merged; lastReceipt = Date(); error = ""
         let newPrice = data.number("price") > 0 ? data.number("price") : data.number("current_price")
@@ -257,13 +318,14 @@ private enum TradeKey {
         }
         var merged: [[String: Any]] = []
         for (_, tick) in sorted {
-            let stamp = first(tick, ["source_event_ms", "timestamp", "dt", "time"])
+            let stamp = first(tick, ["source_event_ms", "event_ms", "timestamp", "dt", "time"])
             let price = tick.number("price_usd") > 0 ? tick.number("price_usd") : tick.number("price")
             let signature = "\(stamp)|\(price)|\(quantity(tick))|\(first(tick, ["type", "trade_type_raw", "tradeType"]))"
             let identifier = first(tick, ["event_id", "eventId", "trade_id", "tradeId"])
             let key = identifier.isEmpty ? "value:\(signature)" : "id:\(identifier)"
             guard seenIDs.insert(key).inserted else { continue }
-            if !stamp.isEmpty && !seenValues.insert(signature).inserted { continue }
+            if identifier.isEmpty && !stamp.isEmpty && seenValues.contains(signature) { continue }
+            seenValues.insert(signature)
             merged.append(tick)
             if merged.count == 40 { break }
         }
@@ -290,12 +352,17 @@ private enum TradeKey {
         } catch { if snapshot == generation { self.error = error.localizedDescription } }
     }
     func refreshQuote(_ snapshot: Int) async {
-        guard !quoteInFlight else { return }
-        quoteInFlight = true; defer { quoteInFlight = false }
+        guard quoteFlight == nil, snapshot == generation else { return }
+        let token = UUID()
+        quoteFlight = token
+        defer { if quoteFlight == token { quoteFlight = nil } }
         do {
             if kr {
                 let data = try await API.call("/api/kr/main-analyze?" + query(["code": code]))
                 accept(data, snapshot)
+                if snapshot == generation, let next = try? await API.call("/api/kr/orderbook?" + query(["code": code])), snapshot == generation {
+                    book = next; lastBook = next
+                }
             } else {
                 let data = try await API.call("/api/fast-price?" + query(["code": code]))
                 accept(data, snapshot)
@@ -314,7 +381,20 @@ private enum TradeKey {
     func refreshHalt() async {
         lastHalt = Date(); let snapshot = generation
         if let data = try? await API.call("/api/halt-status?" + query(["code": code])) {
-            if snapshot == generation { halt = data }
+            guard snapshot == generation else { return }
+            if data.flag("halt_lookup_pending") && data.string("status") == "UNKNOWN" { return }
+            halt = data
+            let explicit = data["remaining_sec"] is NSNumber || !data.string("resumption_trade_time_et").isEmpty
+            let field = explicit ? "remaining_sec" : "next_resume_attempt_sec"
+            let target = data.string(explicit ? "resumption_trade_time_et" : "next_resume_attempt_time_et")
+            let key = [code,data.string("halt_date"),data.string("halt_time_et"),field,target].joined(separator:"|")
+            guard ["HALTED","QUOTE_ONLY"].contains(data.string("status")),
+                  let seconds = data[field] as? NSNumber else {
+                resumeDeadline = nil; resumeKey = ""; return
+            }
+            let candidate = Date().addingTimeInterval(max(0,seconds.doubleValue - max(0,data.number("halt_cache_age_ms"))/1000))
+            resumeDeadline = resumeKey == key ? min(resumeDeadline ?? candidate,candidate) : candidate
+            resumeKey = key
         }
     }
     func refreshTab() async {
@@ -488,15 +568,19 @@ private struct RootScreen: View {
     @State private var fullBook = false
     @State private var tools = false
     @State private var compact = false
+    @State private var recentList = false
     @State private var message = ""
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         VStack(spacing: 0) {
-            if compact { compactHeader } else { header }
-            Tabs(store: store)
+            if compact || store.focus { compactHeader } else { header }
+            if store.focus {
+                Button("집중 모드 종료") { store.focus = false }.font(.caption).padding(6)
+            } else { Tabs(store: store) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
                     GeometryReader { proxy in Color.clear.preference(key: HeaderOffset.self, value: proxy.frame(in: .named("stockScroll")).minY) }.frame(height: 1)
+                    if !store.focus {
                     HStack { Text("●").foregroundStyle(Theme.green); Text(store.quote.string("market_status", "실시간 연결 대기"))
                         Spacer(); Text(store.code) }.font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.sub)
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -505,7 +589,7 @@ private struct RootScreen: View {
                             Chip(title: store.paper ? "모의투자 끄기" : "모의투자 켜기", selected: store.paper) { store.setPaper(!store.paper) }
                             Chip(title: "주문 API 설정", selected: false) { settings = true }
                             Chip(title: "호가 도구", selected: false) { tools = true }
-                            Chip(title: "최근 종목", selected: false) { watchlist = true }
+                            Chip(title: "최근 종목", selected: false) { recentList = true }
                             Chip(title: "시세 복사", selected: false) { UIPasteboard.general.string = "\(store.name) (\(store.code)) · \(store.displayPrice)" }
                             Chip(title: "공유", selected: false) { share() }
                         }
@@ -514,10 +598,19 @@ private struct RootScreen: View {
                         .frame(maxWidth: .infinity)
                     Text(store.connection + (store.error.isEmpty ? "" : " · \(store.error)"))
                         .font(.system(size: 11)).foregroundStyle(store.error.isEmpty ? Theme.sub : Theme.yellow)
+                    }
                     if !store.halt.isEmpty, ["HALTED", "QUOTE_ONLY"].contains(store.halt.string("status")) {
                         Card { VStack(alignment: .leading, spacing: 6) {
                             Text("거래정지 · \(store.halt.string("status"))").font(.headline).foregroundStyle(Theme.yellow)
                             Text(store.halt.string("reason", "공식 거래 재개 공시를 확인하세요.")).font(.caption)
+                            if let deadline = store.resumeDeadline {
+                                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                                    let left = Int(ceil(max(0,deadline.timeIntervalSince(clock.date))))
+                                    let caption = store.halt["remaining_sec"] is NSNumber ? "재개 예정" : "다음 재개 시도"
+                                    Text(left == 0 ? "재개 확인 중" : caption + String(format:" %02d:%02d",left/60,left%60))
+                                        .font(.callout.monospacedDigit().bold())
+                                }
+                            }
                             Text(store.halt.string("message")).font(.caption).foregroundStyle(Theme.sub)
                         }}
                     }
@@ -533,11 +626,12 @@ private struct RootScreen: View {
             .sheet(isPresented: $watchlist) { WatchlistScreen(store: store) }
             .sheet(isPresented: $showOrder) { OrderScreen(store: store, side: orderSide) }
             .sheet(isPresented: $fullBook) { FullBookScreen(store: store) }
+            .sheet(isPresented: $recentList) { Recent129(store: store) }
             .sheet(isPresented: $tools) { QuoteToolsScreen(store: store) }
             .alert("안내", isPresented: Binding(get: { !message.isEmpty }, set: { if !$0 { message = "" } })) {
                 Button("확인") { message = "" }
             } message: { Text(message) }
-            .task { await store.start() }
+            .task { if scenePhase == .active { await store.start() } }
             .onChange(of: scenePhase) { phase in
                 if phase == .active { Task { await store.start() } }
                 else { store.stop() }
@@ -641,6 +735,41 @@ private struct LadderLevel {
     let badge: String
     let indicative: Bool
 }
+private struct BandDetails129: View {
+    let b: [String:Any]
+    @State private var show = false
+    var body: some View {
+        let ats = b.string("phase") == "ATS"
+        let name = ats ? "대체거래소" : "통합(LULD)"
+        let ref = money(b.number("consolidated_reference"))
+        let rate = String(format:"%.1f%%",20*b.number("leverage"))
+        let close = money(b.number("close_reference"))
+        let minimum = money(b.number("minimum_distance"))
+        let details = ats ? "19:30 기준가 \(ref) ±20%" :
+            "종가 \(close) · 19:30 기준가 \(ref)\n높은 값에서 상한, 낮은 값에서 하한 계산\n적용 비율 \(rate) · 최소 폭 \(minimum)"
+        Button(name+" · 상·하한가 계산 기준  ⓘ") { show = true }
+            .font(.caption.bold()).foregroundStyle(Theme.sub).padding(6)
+            .alert(name,isPresented:$show) { Button("확인") {} } message: {
+                Text(details+"\n"+b.string("reference_date")+" 미국 동부 기준 · 추정치")
+            }
+    }
+}
+private struct LadderColumns129: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let w = proposal.width ?? 350
+        return CGSize(width:w,height:subviews.count == 3 ? 28 : 19*44)
+    }
+    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) {
+        let separated = subviews.count == 5
+        let unit = max(0,bounds.width - (separated ? 2 : 0)) / 3.1
+        var x = bounds.minX
+        for (i,view) in subviews.enumerated() {
+            let w:CGFloat = separated && i % 2 == 1 ? 1 : (i == subviews.count/2 ? 1.2 : 0.95)*unit
+            view.place(at:CGPoint(x:x,y:bounds.minY),anchor:.topLeading,proposal:ProposedViewSize(width:w,height:bounds.height))
+            x += w
+        }
+    }
+}
 private struct QuoteScreen: View {
     @ObservedObject var store: StockStore
     @Binding var fullBook: Bool
@@ -671,6 +800,10 @@ private struct QuoteScreen: View {
         let depth = store.kr ? store.book : store.quote.object("order_book")
         for row in depth.rows("asks") { add(value(row), row.number("volume") > 0 ? row.number("volume") : row.number("size"), 0) }
         for row in depth.rows("bids") { add(value(row), 0, row.number("volume") > 0 ? row.number("volume") : row.number("size")) }
+        if !store.kr, !levels.isEmpty, store.price > 0 {
+            let p = (store.price * 1_000_000).rounded() / 1_000_000
+            if levels[p] == nil { levels[p] = LadderLevel(price:p,ask:0,bid:0,badge:"",indicative:false) }
+        }
         let sorted = levels.values.sorted { $0.price > $1.price }
         guard !sorted.isEmpty else { return Array(repeating: nil, count: 19) }
         if store.kr { return Array(sorted.prefix(19)).map(Optional.some) }
@@ -689,15 +822,20 @@ private struct QuoteScreen: View {
         let maxAsk = max(1, levels.compactMap { $0?.ask }.max() ?? 1)
         let maxBid = max(1, levels.compactMap { $0?.bid }.max() ?? 1)
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
+            LadderColumns129 {
                 columnTitle("매도 잔량", "주", color: Color(red: 138/255, green: 181/255, blue: 1)).frame(maxWidth: .infinity)
                 columnTitle("호가", store.kr ? "원" : "원 · USD", color: Theme.text).frame(maxWidth: .infinity)
                 columnTitle("매수 잔량", "주", color: Color(red: 1, green: 139/255, blue: 158/255)).frame(maxWidth: .infinity)
-            }.frame(height: 40).padding(.top, 8)
+            }.frame(height: 28).padding(.top, 8)
             Chip(title: "호가 전체 보기  ↗", selected: false) { fullBook = true }
                 .frame(maxWidth: .infinity).padding(.bottom, 6)
-            limitPin(up: true).padding(.bottom, 1)
-            HStack(spacing: 0) {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                VStack(spacing:2) {
+                    if !store.band.isEmpty { BandDetails129(b:store.band) }
+                    limitPin(up:true)
+                }
+            }.padding(.bottom,1)
+            LadderColumns129 {
                 VStack(spacing: 0) {
                     ForEach(0..<19, id: \.self) { index in
                         if index < (store.kr ? 9 : 13) {
@@ -709,6 +847,7 @@ private struct QuoteScreen: View {
                                 .padding(.horizontal, 6).frame(height: 44)
                         } else if !store.kr {
                             CompactTradePair(ticks: store.ticks, firstIndex: (index - 14) * 2, fx: store.fx)
+                                .clipped().animation(.easeOut(duration:0.16),value:store.ticks.first?.string("source_event_ms"))
                         } else {
                             Color.clear.frame(height: 44)
                         }
@@ -730,7 +869,12 @@ private struct QuoteScreen: View {
             }
             .background(Color(red: 24/255, green: 29/255, blue: 38/255), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border, lineWidth: 1))
-            limitPin(up: false).padding(.top, 1)
+            .overlay {
+                if !store.kr && levels.allSatisfy({ $0 == nil }) {
+                    Text("호가 수신 대기").font(.caption.bold()).foregroundStyle(Theme.sub)
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { _ in limitPin(up:false) }.padding(.top,1)
             if ["HALTED", "QUOTE_ONLY"].contains(store.halt.string("status")) {
                 Chip(title: "KIT 호가 전체 보기  ↗", selected: false) { fullBook = true }
                     .frame(maxWidth: .infinity).padding(.top, 7)
@@ -774,15 +918,15 @@ private struct QuoteScreen: View {
                       (row?.indicative == true ? Theme.yellow : .clear), lineWidth: isCurrent || row?.indicative == true ? 1 : 0))
     }
     private func limitPin(up: Bool) -> some View {
-        let band = store.quote.object("overnight_price_band")
-        let limit = up ? (band.number("verified_upper_limit") > 0 ? band.number("verified_upper_limit") : band.number("upper_limit")) :
-                         (band.number("verified_lower_limit") > 0 ? band.number("verified_lower_limit") : band.number("lower_limit"))
+        let band = store.band
+        let limit = band.number(up ? "upper_limit" : "lower_limit")
+        let tag = (up ? "▲ 상한가" : "▼ 하한가") + (band.isEmpty ? " 대기" : " (추정)")
         let color = up ? Theme.red : Theme.blue
         return HStack(spacing: 0) {
             Text(up ? "-" : " ").frame(maxWidth: .infinity)
             VStack(spacing: 0) {
-                Text(up ? "상한가" : "하한가").font(.system(size: 9, weight: .bold))
-                Text(limit > 0 ? money(limit) : "-").font(.system(size: 13, weight: .bold))
+                Text(tag).font(.system(size: 9, weight: .bold))
+                Text(band.isEmpty ? "—" : limit == 0 ? "$0.00" : money(limit)).font(.system(size: 13, weight: .bold))
             }.frame(maxWidth: .infinity)
             Text(up ? " " : "-").frame(maxWidth: .infinity)
         }.font(.system(size: 10)).foregroundStyle(color).frame(height: 44)
@@ -828,7 +972,7 @@ private struct DepthTrack: View {
                         .frame(maxWidth: .infinity, alignment: ask ? .trailing : .leading).padding(.horizontal, 7)
                 }
             }.frame(height: 44)
-        }.frame(height: 44)
+        }.frame(height: 44).animation(.easeOut(duration:0.16),value:volume)
     }
 }
 private struct CompactTradePair: View {
@@ -852,6 +996,8 @@ private struct CompactTradePair: View {
                             .fontWeight(.bold).foregroundStyle(side == "BUY" ? Theme.red : side == "SELL" ? Theme.blue : Theme.sub)
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }.font(.system(size: 9)).lineLimit(1).minimumScaleFactor(0.7).frame(height: 22)
+                        .id(tick.string("event_id",tick.string("source_event_ms",tick.string("dt"))))
+                        .transition(.asymmetric(insertion:.move(edge:.top).combined(with:.opacity),removal:.opacity))
                 } else {
                     Color.clear.frame(height: 22)
                 }
@@ -917,10 +1063,19 @@ private struct ChartScreen: View {
     @ObservedObject var store: StockStore
     @Environment(\.scenePhase) private var phase
     @State private var height: CGFloat = 730
+    private var prints: [[String:Any]] {
+        var rows = store.ticks
+        let q = store.quote
+        if !q.flag("historical"), q.string("market_source").contains("TossInvest WebSocket"),
+           q.number("stream_source_event_ms") > 0, q.number("price") > 0 {
+            rows.append(["source_event_ms":q.number("stream_source_event_ms"),"price":q.number("price"),"streamOnly":true])
+        }
+        return rows
+    }
 
     var body: some View {
         TZMarketChart(market: store.market, ticker: store.code, price: store.price, fx: store.fx,
-                      active: phase == .active, height: $height)
+                      active: phase == .active, prints: prints, height: $height)
             .id(store.market + ":" + store.code)
             .frame(maxWidth: .infinity).frame(height: height)
     }
@@ -933,6 +1088,7 @@ private struct TZMarketChart: UIViewControllerRepresentable {
     let price: Double
     let fx: Double
     let active: Bool
+    let prints: [[String:Any]]
     @Binding var height: CGFloat
 
     func makeUIViewController(context: Context) -> TZChartController {
@@ -1040,17 +1196,17 @@ private struct TZMarketChart: UIViewControllerRepresentable {
     func refresh(_ value: TZMarketChart) {
         guard input.market == value.market, input.ticker == value.ticker else { return }
         let resume = !input.active && value.active
-        let changed = input.price != value.price || input.fx != value.fx || input.active != value.active
+        let changed = input.price != value.price || input.fx != value.fx || input.active != value.active || !value.prints.isEmpty
         input = value
         guard changed else { return }
-        send(["type": "quote", "price": value.price, "fx": value.fx, "active": value.active, "resume": resume])
+        send(["type": "quote", "price": value.price, "fx": value.fx, "active": value.active, "resume": resume, "prints":value.prints])
     }
     func receive(_ m: [String: Any]) {
         guard !stopped, let type = m["type"] as? String else { return }
         switch type {
         case "ready":
             loaded = true
-            send(["type": "init", "ticker": input.ticker, "market": input.market,
+            send(["type": "init", "prints":input.prints, "ticker": input.ticker, "market": input.market,
                   "price": input.price, "fx": input.fx, "active": input.active,
                   "settings": UserDefaults.standard.string(forKey: prefsKey) ?? "{}",
                   "anchor": UserDefaults.standard.double(forKey: anchorKey)])
@@ -1195,10 +1351,43 @@ function toBar(v){
  return {id,ms,o,c,h:Math.max(+v.high||c,o,c),l:Math.min(+v.low||c,o,c),v:Math.max(0,+v.volume||0),adj,
  gap:!!v.gap_before,ticks:v.tick_received??v.tick_count,total:v.tick_count,one:v.tick_count===1&&!!v.complete}
 }
+// Merge prints with 1m history without counting a trade twice.
+const drafts129=new Map();
+function ingest129(rows){
+ const now=Date.now(),minute=Math.floor(now/60000)*60000;
+ let changed=false;
+ for(const t of rows||[]){
+  const at=millis(t.source_event_ms||t.event_ms||t.timestamp||t.dt);
+  const p=Number(String(t.price_usd||t.price||'').replace(/[$,]/g,''));
+  const qty=t.streamOnly?0:Number(t.tradeVolume||t.trade_volume||t.trade_size||t.size||t.quantity||t.shares||t.volume||0);
+  if(!(at>=minute&&at<minute+60000&&at<=now+3000&&p>0&&okNum(p)&&okNum(qty)&&qty>=0))continue;
+  const id=t.event_id||t.eventId||t.trade_id||t.tradeId||[at,p,qty,t.type].join('|');
+  const order=Number(t.cumulativeVolume||t.native_trade_order_v2||0);
+  let d=drafts129.get(minute);
+  if(!d){d={id:minute,ms:minute,o:p,c:p,h:p,l:p,v:0,first:at,last:at,order,ids:new Set()};drafts129.set(minute,d)}
+  if(d.ids.has(id))continue;
+  d.ids.add(id);changed=true;
+  if(at<d.first){d.first=at;d.o=p}
+  if(at>d.last||(at===d.last&&order>d.order)){d.c=p;d.last=at;d.order=order}
+  d.h=Math.max(p,d.h);d.l=Math.min(p,d.l);d.v+=qty;
+ }
+ for(const key of drafts129.keys())if(key<minute-240000)drafts129.delete(key);
+ return changed
+}
+function visible129(){
+ if(!isMinute()||fallback)return [...raw.values()];
+ const all=new Map(raw),now=Date.now();
+ for(const [ms,d] of drafts129){
+  const b=raw.get(ms);
+  if(b&&ms+60000<=now)continue;
+  all.set(ms,b?{...b,c:d.c,h:Math.max(b.h,d.h),l:Math.min(b.l,d.l),v:Math.max(b.v,d.v)}:{...d})
+ }
+ return [...all.values()]
+}
 function rebuild(){
  const prev=end<bars.length&&end>0?bars[end-1].id:null,mark=bars[selected]?.id;
  let out=[];
- for(let b of [...raw.values()].sort((a,b)=>a.id-b.id)){
+ for(let b of visible129().sort((a,b)=>a.id-b.id)){
   if(opt.adjusted&&b.adj>0){let r=b.adj/b.c;b={...b,o:b.o*r,h:b.h*r,l:b.l*r,c:b.adj}}
   if(isMinute()&&opt.count>1){
    let stamp=b.ms-(exParts(b.ms).minutes%opt.count)*60000;
@@ -1244,6 +1433,10 @@ function received(packet){
  let count=raw.size,changed=false;
  for(const v of data.candles){
   const b=toBar(v);if(!b)continue;
+  if(isMinute()&&!fallback){
+   b.ms=b.id=Math.floor(b.ms/60000)*60000;
+   if(b.ms>Date.now())continue;
+  }
   const prev=raw.get(b.id);
   if(!prev||Object.keys(b).some(k=>!Object.is(b[k],prev[k]))){raw.set(b.id,b);changed=true}
  }
@@ -1256,7 +1449,7 @@ function received(packet){
  source=String(data.source||(isTick()?'서버 저장 실제 체결':isMinute()?'서버 저장 1분봉':'일봉'));
  if(fallback)source+=' · 기본 차트';
  message=raw.size?'':data.loading?'과거 차트를 불러오는 중…':isTick()?'저장된 체결을 기다리고 있습니다':'표시할 봉이 없습니다';
- if(changed||!raw.size||!isMinute()&&!isTick())rebuild();else paint();
+ if(changed||!raw.size||isMinute()&&drafts129.size||!isMinute()&&!isTick())rebuild();else paint();
  if(more&&before&&raw.size>count&&bars.length<120&&autofill<5){
   autofill++;timer=setTimeout(()=>load(true),500)
  }else schedule(isTick()?1000:isMinute()&&!fallback?3000:30000)
@@ -1280,6 +1473,9 @@ window.tzReceive=function(m){
  }
  if(m.type==='init'||m.type==='quote'){
   live=+m.price||0;fx=+m.fx||0;paused=!m.active;
+  if(!paused&&ingest129(m.prints)&&isMinute()&&!fallback){
+   message='';rebuild()
+  }
   if(paused)clearTimeout(timer);
   else if(!inflight&&(!timer||m.type==='init'||m.resume))load(false)
  }
@@ -1802,12 +1998,35 @@ private struct WatchlistScreen: View {
             .task { await store.loadFavorites(); await store.refreshAlerts() }.preferredColorScheme(.dark)
     }
 }
+private struct Recent129: View {
+    @ObservedObject var store: StockStore
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                if store.recent.isEmpty { Text("최근 조회한 종목이 없습니다.") }
+                ForEach(Array(store.recent.enumerated()), id: \.offset) { item in
+                    Button { store.open(item.element); dismiss() } label: {
+                        Text([item.element["market"],item.element["code"],item.element["name"]].compactMap { $0 }.joined(separator:"  "))
+                    }
+                }
+            }.navigationTitle("최근 종목").toolbar { Button("닫기") { dismiss() } }
+        }.preferredColorScheme(.dark)
+    }
+}
 private struct QuoteToolsScreen: View {
     @ObservedObject var store: StockStore
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("quote_note") private var note = ""
-    @AppStorage("quote_target") private var target = ""
-    @AppStorage("quote_stop") private var lower = ""
+    @AppStorage private var note: String
+    @AppStorage private var target: String
+    @AppStorage private var lower: String
+    @MainActor init(store:StockStore) {
+        self.store = store
+        let key = store.market + "." + store.code + "."
+        _note = AppStorage(wrappedValue:"",key+"note")
+        _target = AppStorage(wrappedValue:"",key+"target")
+        _lower = AppStorage(wrappedValue:"",key+"lower")
+    }
     var body: some View {
         NavigationStack { Form {
             Section("호가 도구 · \(store.code)") {
@@ -1815,6 +2034,16 @@ private struct QuoteToolsScreen: View {
                 TextField("목표 가격 메모", text: $target).keyboardType(.decimalPad)
                 TextField("하단 가격 메모", text: $lower).keyboardType(.decimalPad)
                 TextField("메모", text: $note, axis: .vertical)
+            }
+            Section("화면 및 갱신") {
+                Button("집중 모드 시작") { store.focus = true; dismiss() }
+                Toggle("데이터 절약",isOn:$store.saver)
+                Text("미국 시세 2초 · 알림 10초 간격").font(.caption)
+            }
+            Section("알림 이력") {
+                ForEach(Array(store.alerts.prefix(20).enumerated()),id: \.offset) { pair in
+                    Text(pair.element.string("message",pair.element.string("title"))).font(.caption)
+                }
             }
             Section("데이터") { Text("체결강도: \(store.quote.string("exec_strength", "-"))")
                 Text("시세: \(store.connection)") }
