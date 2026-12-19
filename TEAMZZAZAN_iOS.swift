@@ -203,7 +203,7 @@ private enum TradeKey {
     var connection: String {
         guard let lastReceipt else { return error.isEmpty ? "연결 중" : "연결 실패 · 자동 재시도" }
         let age = Date().timeIntervalSince(lastReceipt)
-        return age > (kr ? 8 : 4) ? "응답 지연 · \(Int(age))초 전" : "서버 응답 정상 · \(lastReceipt.formatted(date: .omitted, time: .standard))"
+        return age > (kr ? 8 : (quote.string("session_code") == "CLOSED" ? 15 : 4)) ? "응답 지연 · \(Int(age))초 전" : "서버 응답 정상 · \(lastReceipt.formatted(date: .omitted, time: .standard))"
     }
     func open(_ item: [String: Any]) {
         let symbol = item.string("code", item.string("symbol")).uppercased()
@@ -242,7 +242,8 @@ private enum TradeKey {
         defer { if id == loopID { stop() } }
         while id == loopID && !Task.isCancelled {
             await refreshQuote(generation)
-            try? await Task.sleep(nanoseconds: kr ? 2_500_000_000 : (saver ? 2_000_000_000 : 500_000_000))
+            let closed = !kr && quote.string("session_code") == "CLOSED"
+            try? await Task.sleep(nanoseconds: closed ? 10_000_000_000 : (kr ? 2_500_000_000 : (saver ? 2_000_000_000 : 500_000_000)))
         }
     }
     func stop() {
@@ -364,7 +365,23 @@ private enum TradeKey {
                     book = next; lastBook = next
                 }
             } else {
-                let data = try await API.call("/api/fast-price?" + query(["code": code]))
+                var data = try await API.call("/api/fast-price?" + query(["code": code]))
+                guard snapshot == generation else { return }
+                if data.string("session_code") == "CLOSED", data.number("price") <= 0, data.number("current_price") <= 0 {
+                    if quote.flag("chartCloseFallback"), price > 0 {
+                        data["current_price"] = price
+                        data["base"] = base
+                        data["chartCloseFallback"] = true
+                    } else if let chart = try? await API.call("/api/chart-data?" + query(["code": code, "range": "1M"])),
+                              snapshot == generation, chart.string("code").uppercased() == code,
+                              let last = chart.rows("candles").last, last.number("close") > 0 {
+                        data["current_price"] = last.number("close")
+                        data["chartCloseFallback"] = true
+                        if data.number("base") <= 0 {
+                            data["base"] = chart.rows("candles").dropLast().last?.number("close")
+                        }
+                    }
+                }
                 accept(data, snapshot)
             }
         } catch { if snapshot == generation { self.error = error.localizedDescription } }
@@ -801,7 +818,7 @@ private struct QuoteScreen: View {
         let depth = store.kr ? store.book : store.quote.object("order_book")
         for row in depth.rows("asks") { add(value(row), row.number("volume") > 0 ? row.number("volume") : row.number("size"), 0) }
         for row in depth.rows("bids") { add(value(row), 0, row.number("volume") > 0 ? row.number("volume") : row.number("size")) }
-        if !store.kr, !levels.isEmpty, store.price > 0 {
+        if !store.kr, closed || !levels.isEmpty, store.price > 0 {
             let p = (store.price * 1_000_000).rounded() / 1_000_000
             if levels[p] == nil { levels[p] = LadderLevel(price:p,ask:0,bid:0,badge:"",indicative:false) }
         }
@@ -828,6 +845,9 @@ private struct QuoteScreen: View {
                 columnTitle("호가", store.kr ? "원" : "원 · USD", color: Theme.text).frame(maxWidth: .infinity)
                 columnTitle("매수 잔량", "주", color: Color(red: 1, green: 139/255, blue: 158/255)).frame(maxWidth: .infinity)
             }.frame(height: 28).padding(.top, 8)
+            if store.quote.flag("chartCloseFallback") {
+                Text("장 마감 · 차트 종가 기준").font(.caption).foregroundStyle(Theme.sub)
+            }
             Chip(title: "호가 전체 보기  ↗", selected: false) { fullBook = true }
                 .frame(maxWidth: .infinity).padding(.bottom, 6)
             TimelineView(.periodic(from: .now, by: 1)) { _ in
