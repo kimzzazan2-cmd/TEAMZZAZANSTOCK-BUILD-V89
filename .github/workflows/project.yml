@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - TEAMZZAZAN_iOS.swift
+      - project.yml
       - .github/workflows/TEAMZZAZAN_iOS.swift
       - .github/workflows/project.yml
   pull_request:
     paths:
       - TEAMZZAZAN_iOS.swift
+      - project.yml
       - .github/workflows/TEAMZZAZAN_iOS.swift
       - .github/workflows/project.yml
   workflow_dispatch:
@@ -17,7 +19,7 @@ permissions:
   contents: read
 
 jobs:
-  simulator-build:
+  device-build:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -33,32 +35,6 @@ jobs:
             echo 'TEAMZZAZAN_iOS.swift is missing.' >&2
             exit 1
           fi
-      - name: Create XcodeGen project configuration
-        run: |
-          cat > project.yml <<'PROJECT'
-          name: TEAMZZAZAN
-          options:
-            bundleIdPrefix: kr.pe.teamzzazan
-          settings:
-            base:
-              SWIFT_VERSION: "5.0"
-              IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-              TARGETED_DEVICE_FAMILY: "1,2"
-          targets:
-            TEAMZZAZAN:
-              type: application
-              platform: iOS
-              deploymentTarget: "16.0"
-              sources:
-                - path: TEAMZZAZAN_iOS.swift
-                  type: file
-              settings:
-                base:
-                  PRODUCT_BUNDLE_IDENTIFIER: kr.pe.teamzzazan.stock.ios
-                  PRODUCT_NAME: TEAMZZAZAN
-                  GENERATE_INFOPLIST_FILE: YES
-                  INFOPLIST_KEY_CFBundleDisplayName: TEAMZZAZAN
-          PROJECT
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate Xcode project

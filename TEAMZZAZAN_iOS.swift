@@ -1057,7 +1057,8 @@ private struct FullBookScreen: View {
     }
 }
 private struct Candle: Identifiable {
-    let id: Int; let time: String; let close: Double; let high: Double; let low: Double; let volume: Double
+    let id: Int; let time: String; let close: Double; let high: Double; let low: Double
+    let volume: Double; let ma5: Double?; let ma20: Double?
 }
 private struct ChartScreen: View {
     @ObservedObject var store: StockStore
@@ -2231,7 +2232,7 @@ private struct CryptoScreen: View {
                 let value = pair.element.number("close")
                 return value > 0 ? Candle(id: pair.offset, time: pair.element.string("time"), close: value,
                                           high: pair.element.number("high"), low: pair.element.number("low"),
-                                          volume: pair.element.number("volume")) : nil
+                                          volume: pair.element.number("volume"), ma5: nil, ma20: nil) : nil
             }
         }
     }

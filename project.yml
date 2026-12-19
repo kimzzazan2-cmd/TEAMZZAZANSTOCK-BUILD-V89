@@ -6,7 +6,6 @@ settings:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    CODE_SIGN_STYLE: Automatic
 targets:
   TEAMZZAZAN:
     type: application
@@ -19,7 +18,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: kr.pe.teamzzazan.stock.ios
         PRODUCT_NAME: TEAMZZAZAN
-        GENERATE_INFOPLIST_FILE: YES
+        GENERATE_INFOPLIST_FILE: "YES"
+        MARKETING_VERSION: "1.2.9"
+        CURRENT_PROJECT_VERSION: "129"
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
         INFOPLIST_KEY_CFBundleDisplayName: TEAMZZAZAN
-        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
-        SWIFT_EMIT_LOC_STRINGS: YES

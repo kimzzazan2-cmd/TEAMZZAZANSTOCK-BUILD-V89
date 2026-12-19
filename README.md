@@ -1,11 +1,27 @@
-# TEAMZZAZAN iOS build
+# TEAMZZAZAN iOS V129
 
-This package contains one Swift source file, an XcodeGen project specification, and a GitHub Actions workflow.
+iOS 16 이상 iPhone과 iPad용 SwiftUI 통합 소스입니다. 기존 프로젝트에 적용할 때는 기존 통합 파일을 백업한 후 TEAMZZAZAN_iOS.swift 한 파일을 교체하세요. 앱 진입점은 이 파일에 포함됩니다.
 
-1. Put all files, including `.github/workflows/ios-build.yml`, at the root of your GitHub repository.
-2. Open **Actions → iOS build → Run workflow**. A push changing these files also triggers a build.
-3. Check the build result. Download `TEAMZZAZAN-iOS-Simulator` from a successful run. If it fails, download `TEAMZZAZAN-iOS-Build-Log`.
+## 새로 빌드하기
 
-The artifact is an **unsigned iOS Simulator app** for build verification. It is not an installable iPhone IPA. An installable IPA requires Apple signing credentials, provisioning, and a separate signed archive workflow. No secret keys are contained in this project.
+1. Mac에서 Xcode와 XcodeGen을 준비하고 압축을 푼 폴더에서 `xcodegen generate --spec project.yml`을 실행합니다.
+2. TEAMZZAZAN.xcodeproj를 열고 Signing & Capabilities에서 본인 개발 팀을 선택합니다. 필요한 경우 본인 팀이 사용할 수 있는 번들 ID로 변경합니다.
+3. iPhone 또는 iPad를 선택해 실행합니다. 번들 ID가 바뀌면 기존 기기의 메모와 설정, 키체인 항목이 이어지지 않을 수 있습니다.
 
-The current Swift source is a functional port in progress. GitHub build success validates compilation, not Android visual or feature parity. In particular, background push notifications and Android APK update behavior have not been ported.
+GitHub Actions를 사용하는 경우 숨김 폴더 .github를 포함해 압축 내용물을 저장소 루트에 놓습니다. iOS build를 실행하면 빌드 성공 시 미서명 IPA를 생성합니다. 설치에는 별도로 서명이 필요합니다. 포함된 워크플로는 소스나 빌드 설정을 푸시할 때에도 실행됩니다.
+
+## 운영 연동
+
+기존 서버 https://teamzzazan.xyz:8080 을 사용합니다. 서버 파일이나 Android 앱은 이 패키지로 변경되지 않습니다. V127의 호가 유효시간과 V129의 계산 결과가 포함된 응답을 전제로 합니다. 서버가 V129를 제공하지 않으면 미국 주식의 추정 상·하한가가 대기로 표시됩니다. 분봉 기반 추정치와 거래소 확정 가격은 다를 수 있습니다. 앱 내 차트와 화면 변경은 iOS 재빌드가 필요합니다.
+
+## 확인할 항목
+
+- 시세 화면에서 종목을 빠르게 전환한 뒤 이전 종목 가격과 잔량이 남는지 확인합니다. V127 빈 호가와 만료 후에는 잔량이 사라져야 합니다. 휴장은 서버의 마지막 스냅샷을 유지합니다.
+- 미국 데이장 구간이 전환되면 이전 상·하한가가 사라지고 새 응답 수신 후 계산 기준이 바뀌어야 합니다. 하한 0은 $0.00으로 표시됩니다.
+- 차트에서 1분봉, 틱봉, 확대와 축소, 전체화면과 복귀, 과거 구간 로딩을 확인합니다. 1분봉은 실시간 체결로 보완하고 이후 서버 기록으로 대체합니다.
+- 최근 종목, 종목별 메모, 관심종목, 집중 모드, 절약 모드와 백그라운드 복귀를 확인합니다. 이전 공용 메모는 특정 종목에 임의로 옮기지 않습니다.
+- 실계좌 주문은 테스트하지 않았습니다. 테스트에는 모의투자를 사용하세요.
+
+## 검증 범위
+
+Swift 구문 분석과 포함된 차트의 브라우저 테스트를 수행했습니다. 차트 테스트는 샘플 데이터로 중복, 시간 역순, 다음 분 전환, 미래 분봉 제외, 틱봉 전환 및 375·430·768·1024 폭을 확인했습니다. Xcode 빌드, 실제 서버 연결, 실기기 비교는 미확인입니다. 기준 자료는 기존 iOS 통합 파일, 12월 차트 패치, Android LauncherActivity와 버전별 패치입니다. 운영 RemoteApp.java 전체와 대조하지 못했습니다.
