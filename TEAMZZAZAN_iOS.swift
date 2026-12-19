@@ -782,8 +782,9 @@ private struct QuoteScreen: View {
     }
     private var ladder: [LadderLevel?] {
         var levels: [Double: LadderLevel] = [:]
-        func add(_ price: Double, _ ask: Double, _ bid: Double, _ badge: String = "", _ indicative: Bool = false) {
-            guard price.isFinite, price > 0, ask > 0 || bid > 0 || store.kr else { return }
+        let closed = store.quote.object("order_book").string("depth_session_v127", store.quote.string("session_code")) == "CLOSED"
+        func add(_ price: Double, _ ask: Double, _ bid: Double, _ badge: String = "", _ indicative: Bool = false, displayLevel: Bool = false) {
+            guard price.isFinite, price > 0, ask > 0 || bid > 0 || store.kr || (closed && displayLevel) else { return }
             let key = (price * 1_000_000).rounded() / 1_000_000
             let old = levels[key]
             levels[key] = LadderLevel(price: key, ask: max(old?.ask ?? 0, ask), bid: max(old?.bid ?? 0, bid),
@@ -796,7 +797,7 @@ private struct QuoteScreen: View {
                                current < 50000 ? 50 : current < 200000 ? 100 : current < 500000 ? 500 : 1000
             for offset in -9...9 { add(current + Double(offset) * tick, 0, 0) }
         }
-        for row in rawTiers { add(value(row), row.number("ask_volume"), row.number("bid_volume"), row.string("badge"), row.flag("is_indicative")) }
+        for row in rawTiers { add(value(row), row.number("ask_volume"), row.number("bid_volume"), row.string("badge"), row.flag("is_indicative"), displayLevel: row.flag("display_level")) }
         let depth = store.kr ? store.book : store.quote.object("order_book")
         for row in depth.rows("asks") { add(value(row), row.number("volume") > 0 ? row.number("volume") : row.number("size"), 0) }
         for row in depth.rows("bids") { add(value(row), 0, row.number("volume") > 0 ? row.number("volume") : row.number("size")) }
